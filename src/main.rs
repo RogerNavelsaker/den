@@ -1,4 +1,5 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -33,6 +34,13 @@ enum Commands {
     Search {
         /// Search query.
         query: String,
+    },
+    /// Open .den/den.toml in $EDITOR.
+    Edit,
+    /// Generate shell completions (bash, zsh, fish).
+    Completions {
+        /// Shell: bash, zsh, or fish.
+        shell: Shell,
     },
     /// Print shell hook for bash, zsh, fish, or nu (e.g. `eval "$(den hook bash)"`).
     Hook {
@@ -388,6 +396,25 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Commands::Edit => {
+            let Some(p) = repo_manifest_path() else {
+                eprintln!("{} .den/den.toml not found", yellow("error:"));
+                return ExitCode::from(1);
+            };
+            let editor = env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+            match Command::new(&editor).arg(&p).status() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("error launching {editor}: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "den", &mut std::io::stdout());
+            ExitCode::SUCCESS
         }
         Commands::Hook { shell } => {
             match shell.as_str() {
