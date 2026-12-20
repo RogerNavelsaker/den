@@ -386,6 +386,9 @@ fn main() -> ExitCode {
                     (ckey == key && Path::new(cpath).exists()).then(|| cpath.to_string())
                 });
                 if cached.is_none() {
+                    if !cli.quiet {
+                        eprintln!("den: building environment in background...");
+                    }
                     if let Ok(exe) = env::current_exe() {
                         let _ = Command::new(exe)
                             .args(["activate", "--quiet"])
