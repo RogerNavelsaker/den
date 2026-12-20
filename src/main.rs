@@ -149,6 +149,23 @@ fn allow_current_dir() -> Result<PathBuf, String> {
     Ok(manifest)
 }
 
+fn format_duration(d: std::time::Duration) -> String {
+    let total_ms = d.as_secs_f64() * 1000.0;
+    if total_ms < 1000.0 {
+        format!("{total_ms:.1}ms")
+    } else {
+        let secs = d.as_secs();
+        let rem_ms = d.subsec_millis();
+        if secs < 60 {
+            format!("{secs}s {rem_ms}ms")
+        } else {
+            let mins = secs / 60;
+            let rem_s = secs % 60;
+            format!("{mins}m {rem_s}s")
+        }
+    }
+}
+
 fn is_agent_or_ci() -> bool {
     for var in [
         "CI",
@@ -499,13 +516,13 @@ fn main() -> ExitCode {
                 build_profile(&merged)
             };
             if !cli.quiet && !is_agent_or_ci() {
-                let ms = t0.elapsed().as_millis();
+                let dur = format_duration(t0.elapsed());
                 let mut vars: Vec<&str> = vec!["DEN_HOST"];
                 if store_path.is_some() {
                     vars.push("PATH");
                 }
                 vars.extend(merged.env.keys().map(|k| k.as_str()));
-                eprintln!("✓ den: activated in {ms}ms (+{})", vars.join(", +"));
+                eprintln!("✓ den: activated in {dur} (+{})", vars.join(", +"));
             }
             if nu {
                 let mut map = merged.env.clone();
