@@ -539,9 +539,14 @@ fn main() -> ExitCode {
                 cached
             } else {
                 if !cli.quiet && !is_agent_or_ci() && !merged.packages.is_empty() {
-                    eprintln!("  ↳ building den profile ({} packages)...", merged.packages.len());
+                    eprintln!("• den: building profile ({} packages)...", merged.packages.len());
                 }
-                build_profile(&merged)
+                let tb = std::time::Instant::now();
+                let sp = build_profile(&merged);
+                if !cli.quiet && !is_agent_or_ci() && sp.is_some() {
+                    eprintln!("✓ den: profile ready in {}", format_duration(tb.elapsed()));
+                }
+                sp
             };
             if !cli.quiet && !is_agent_or_ci() {
                 let dur = format_duration(t0.elapsed());
