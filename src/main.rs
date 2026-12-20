@@ -76,6 +76,9 @@ enum Commands {
     Logs {
         /// Service name.
         service: String,
+        /// Follow log output.
+        #[arg(short, long)]
+        follow: bool,
     },
     /// Run a named script from [scripts] inside the stacked environment.
     Run {
@@ -583,8 +586,18 @@ fn main() -> ExitCode {
             println!("{} .den/den.lock ({} inputs)", green("wrote"), locked.len());
             ExitCode::SUCCESS
         }
-        Commands::Logs { service } => {
+        Commands::Logs { service, follow } => {
             let log_path = format!(".den/logs/{service}.log");
+            if follow {
+                let status = Command::new("tail").args(["-f", &log_path]).status();
+                return match status {
+                    Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                    Err(e) => {
+                        eprintln!("error tailing {log_path}: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             match fs::read_to_string(&log_path) {
                 Ok(content) => {
                     print!("{content}");
