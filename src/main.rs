@@ -1,5 +1,6 @@
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
+use clap_complete_nushell::Nushell;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -26,6 +27,14 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(ValueEnum, Clone, Debug)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Nu,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Initialize .den/den.toml in the current directory and allow it.
@@ -43,10 +52,10 @@ enum Commands {
     },
     /// Open .den/den.toml in $EDITOR.
     Edit,
-    /// Generate shell completions (bash, zsh, fish).
+    /// Generate shell completions (bash, zsh, fish, nu).
     Completions {
-        /// Shell: bash, zsh, or fish.
-        shell: Shell,
+        /// Shell: bash, zsh, fish, or nu.
+        shell: CompletionShell,
     },
     /// Print shell hook for bash, zsh, fish, or nu (e.g. `eval "$(den hook bash)"`).
     Hook {
@@ -508,7 +517,12 @@ fn main() -> ExitCode {
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
-            generate(shell, &mut cmd, "den", &mut std::io::stdout());
+            match shell {
+                CompletionShell::Bash => generate(Shell::Bash, &mut cmd, "den", &mut std::io::stdout()),
+                CompletionShell::Zsh => generate(Shell::Zsh, &mut cmd, "den", &mut std::io::stdout()),
+                CompletionShell::Fish => generate(Shell::Fish, &mut cmd, "den", &mut std::io::stdout()),
+                CompletionShell::Nu => generate(Nushell, &mut cmd, "den", &mut std::io::stdout()),
+            }
             ExitCode::SUCCESS
         }
         Commands::Hook { shell } => {
