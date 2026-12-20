@@ -415,6 +415,10 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
         let _ = fs::write(cache_file, format!("{key}\t{store_path}\n"));
         Some(store_path)
     } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            eprintln!("den: nix build failed:\n{}", err.trim());
+        }
         None
     }
 }
