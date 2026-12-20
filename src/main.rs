@@ -345,7 +345,13 @@ fn main() -> ExitCode {
                 println!("{} {}", green("created"), manifest.display());
             }
             let _ = allow_current_dir();
-            println!("{} .den/den.toml (allowed)", green("initialized"));
+            if !cli.quiet && !is_agent_or_ci() {
+                println!("⚡︎ {} .den/den.toml (allowed)", green("initialized"));
+                println!("\nNext:");
+                println!("  $ den add <package>   Add a package to .den/den.toml");
+                println!("  $ den status          Inspect stacked manifests");
+                println!("  $ den up              Start background [services]");
+            }
             ExitCode::SUCCESS
         }
         Commands::Allow => {
@@ -487,6 +493,9 @@ fn main() -> ExitCode {
                 }
                 cached
             } else {
+                if !cli.quiet && !is_agent_or_ci() && !merged.packages.is_empty() {
+                    eprintln!("  ↳ building den profile ({} packages)...", merged.packages.len());
+                }
                 build_profile(&merged)
             };
             if !cli.quiet && !is_agent_or_ci() {
