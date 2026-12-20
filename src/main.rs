@@ -148,7 +148,11 @@ struct DenManifest {
     #[serde(default)]
     trusted_public_keys: Vec<String>,
     #[serde(default)]
+    allow_unfree: bool,
+    #[serde(default)]
     on_enter: Option<String>,
+    #[serde(default)]
+    on_leave: Option<String>,
 }
 
 fn allow_file_path() -> Option<PathBuf> {
@@ -257,8 +261,14 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
             merged.scripts.extend(m.scripts);
             merged.substituters.extend(m.substituters);
             merged.trusted_public_keys.extend(m.trusted_public_keys);
+            if m.allow_unfree {
+                merged.allow_unfree = true;
+            }
             if m.on_enter.is_some() {
                 merged.on_enter = m.on_enter;
+            }
+            if m.on_leave.is_some() {
+                merged.on_leave = m.on_leave;
             }
             sources.push(def);
         }
@@ -283,8 +293,14 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
         merged.scripts.extend(m.scripts);
         merged.substituters.extend(m.substituters);
         merged.trusted_public_keys.extend(m.trusted_public_keys);
+        if m.allow_unfree {
+            merged.allow_unfree = true;
+        }
         if m.on_enter.is_some() {
             merged.on_enter = m.on_enter;
+        }
+        if m.on_leave.is_some() {
+            merged.on_leave = m.on_leave;
         }
         sources.push(repo);
     }
@@ -360,6 +376,9 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
     let _ = fs::create_dir_all(".den");
     let mut cmd = Command::new("nix-build");
     cmd.args(["--out-link", ".den/.gc-root", "-E", &expr]);
+    if merged.allow_unfree {
+        cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+    }
     if !merged.substituters.is_empty() {
         cmd.args(["--option", "extra-substituters", &merged.substituters.join(" ")]);
     }
@@ -662,6 +681,9 @@ fn main() -> ExitCode {
             println!("unset DEN_HOST");
             for k in merged.env.keys() {
                 println!("unset {k}");
+            }
+            if let Some(ref hook) = merged.on_leave {
+                println!("{hook}");
             }
             ExitCode::SUCCESS
         }
