@@ -397,8 +397,8 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
         "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{nix_extra}; }}"
     );
     let _ = fs::create_dir_all(".den");
-    let mut cmd = Command::new("nix-build");
-    cmd.args(["--out-link", ".den/.gc-root", "-E", &expr]);
+    let mut cmd = Command::new("nix");
+    cmd.args(["build", "--impure", "--out-link", ".den/.gc-root", "--print-out-paths", "--expr", &expr]);
     if merged.allow_unfree {
         cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
     }
