@@ -132,6 +132,22 @@ fn allow_current_dir() -> Result<PathBuf, String> {
     Ok(manifest)
 }
 
+fn is_agent_or_ci() -> bool {
+    for var in [
+        "CI",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "PI_CODING_AGENT_DIR",
+        "ANTIGRAVITY_CLI",
+        "ORCA_TERMINAL_HANDLE",
+    ] {
+        if env::var_os(var).is_some() {
+            return true;
+        }
+    }
+    env::var("TERM").map(|t| t == "dumb").unwrap_or(false)
+}
+
 fn worktree_den_host() -> String {
     let mut h = DefaultHasher::new();
     if let Ok(cwd) = env::current_dir() {
@@ -386,7 +402,7 @@ fn main() -> ExitCode {
                     (ckey == key && Path::new(cpath).exists()).then(|| cpath.to_string())
                 });
                 if cached.is_none() {
-                    if !cli.quiet {
+                    if !cli.quiet && !is_agent_or_ci() {
                         eprintln!("den: building environment in background...");
                     }
                     if let Ok(exe) = env::current_exe() {
