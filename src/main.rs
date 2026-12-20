@@ -70,6 +70,15 @@ enum Commands {
         /// Package name (e.g. jq or rn:gh-ops).
         package: String,
     },
+    /// Remove a package from .den/den.toml.
+    Remove {
+        /// Package name.
+        package: String,
+    },
+    /// List all allowed den environments.
+    Envs,
+    /// Print shell commands to unset den environment variables.
+    Deactivate,
     /// Pin [inputs] flake revisions into .den/den.lock.
     Lock,
     /// Show logs for a service started by `den up`.
@@ -583,6 +592,46 @@ fn main() -> ExitCode {
                 }
             } else {
                 println!("{package} already in {}", p.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Remove { package } => {
+            let Some(p) = repo_manifest_path() else {
+                eprintln!("{} .den/den.toml not found", yellow("error:"));
+                return ExitCode::from(1);
+            };
+            let mut m = load_manifest(&p);
+            let before = m.packages.len();
+            m.packages.retain(|x| x != &package);
+            if m.packages.len() < before {
+                if let Ok(serialized) = toml::to_string_pretty(&m) {
+                    let _ = fs::write(&p, serialized);
+                    println!("✓ {} {package} from {}", green("removed"), p.display());
+                }
+            } else {
+                println!("{package} not found in {}", p.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Envs => {
+            let Some(allow_file) = allow_file_path() else {
+                return ExitCode::SUCCESS;
+            };
+            let raw = fs::read_to_string(&allow_file).unwrap_or_default();
+            let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+            println!("Allowed environments ({}):", lines.len());
+            for l in lines {
+                let exists = Path::new(l).exists();
+                let badge = if exists { green("ok") } else { yellow("missing") };
+                println!("  [{badge}] {l}");
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Deactivate => {
+            let (_, merged) = merged_manifest();
+            println!("unset DEN_HOST");
+            for k in merged.env.keys() {
+                println!("unset {k}");
             }
             ExitCode::SUCCESS
         }
