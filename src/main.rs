@@ -18,8 +18,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize .den/den.toml and .envrc in the current directory.
+    /// Initialize .den/den.toml in the current directory and allow it.
     Init,
+    /// Allow .den/den.toml in the current directory for auto-activation.
+    Allow,
+    /// Print shell hook for bash, zsh, or nu (e.g. `eval "$(den hook bash)"`).
+    Hook {
+        /// Shell name: bash, zsh, or nu.
+        shell: String,
+    },
     /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
     Status,
     /// Build/cache the stacked Nix profile and print shell exports for direnv.
@@ -58,6 +65,30 @@ struct DenManifest {
     services: BTreeMap<String, String>,
     #[serde(default)]
     on_enter: Option<String>,
+}
+
+fn allow_file_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/den/allowed"))
+}
+
+fn allow_current_dir() -> Result<PathBuf, String> {
+    let manifest = repo_manifest_path().ok_or_else(|| ".den/den.toml not found".to_string())?;
+    let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    if let Some(parent) = allow_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let key = manifest.to_string_lossy().into_owned();
+    let existing = fs::read_to_string(&allow_file).unwrap_or_default();
+    if !existing.lines().any(|l| l == key) {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&key);
+        updated.push('\n');
+        fs::write(&allow_file, updated).map_err(|e| e.to_string())?;
+    }
+    Ok(manifest)
 }
 
 fn worktree_den_host() -> String {
@@ -209,11 +240,37 @@ fn main() -> ExitCode {
                 }
                 println!("{} {}", green("created"), manifest.display());
             }
-            let envrc = Path::new(".envrc");
-            if !envrc.exists() {
-                let _ = fs::write(envrc, "watch_file .den/den.toml\neval \"$(den activate)\"\n");
-                let _ = Command::new("direnv").args(["allow", "."]).output();
-                println!("{} .envrc (direnv allowed)", green("created"));
+            let _ = allow_current_dir();
+            println!("{} .den/den.toml (allowed)", green("initialized"));
+            ExitCode::SUCCESS
+        }
+        Commands::Allow => {
+            match allow_current_dir() {
+                Ok(p) => {
+                    println!("{} {}", green("allowed"), p.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Hook { shell } => {
+            match shell.as_str() {
+                "bash" => println!(
+                    "_den_hook() {{ [ -f .den/den.toml ] && den activate --if-allowed 2>/dev/null | source /dev/stdin; }}\nPROMPT_COMMAND=\"_den_hook;${{PROMPT_COMMAND:-}}\""
+                ),
+                "zsh" => println!(
+                    "_den_hook() {{ [ -f .den/den.toml ] && eval \"$(den activate --if-allowed 2>/dev/null)\"; }}\nprecmd_functions+=(_den_hook)"
+                ),
+                "nu" => println!(
+                    "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ ^den activate --if-allowed --nu | from json | load-env }} }})"
+                ),
+                other => {
+                    eprintln!("unsupported shell '{other}' (use bash, zsh, or nu)");
+                    return ExitCode::from(1);
+                }
             }
             ExitCode::SUCCESS
         }
