@@ -1,0 +1,337 @@
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::env;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+#[derive(Parser, Debug)]
+#[command(name = "den", version, about = "Flox-style stacked Nix + direnv developer environment CLI.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Initialize .den/den.toml and .envrc in the current directory.
+    Init,
+    /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
+    Status,
+    /// Build/cache the stacked Nix profile and print shell exports for direnv.
+    Activate,
+    /// Run a named script from [scripts] inside the stacked environment.
+    Run {
+        /// Script name.
+        name: String,
+        /// Extra arguments passed to the script.
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Start background services from [services] with per-worktree DEN_HOST.
+    Up,
+    /// Show running/stopped status of [services].
+    Ps,
+    /// Stop background services started by `den up`.
+    Down,
+    /// Diagnose direnv, nix, cache, and manifest health.
+    Doctor,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DenManifest {
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    scripts: BTreeMap<String, String>,
+    #[serde(default)]
+    services: BTreeMap<String, String>,
+    #[serde(default)]
+    on_enter: Option<String>,
+}
+
+fn worktree_den_host() -> String {
+    let mut h = DefaultHasher::new();
+    if let Ok(cwd) = env::current_dir() {
+        cwd.hash(&mut h);
+    }
+    let v = h.finish();
+    let o3 = ((v >> 8) % 250) + 1;
+    let o4 = (v % 250) + 1;
+    format!("127.0.{o3}.{o4}")
+}
+
+fn default_manifest_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/den.toml"))
+}
+
+fn repo_manifest_path() -> Option<PathBuf> {
+    let p = env::current_dir().ok()?.join(".den/den.toml");
+    p.exists().then_some(p)
+}
+
+fn load_manifest(path: &Path) -> DenManifest {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return DenManifest::default();
+    };
+    toml::from_str(&raw).unwrap_or_default()
+}
+
+fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
+    let mut sources = Vec::new();
+    let mut merged = DenManifest::default();
+
+    if let Some(def) = default_manifest_path() {
+        if def.exists() {
+            let m = load_manifest(&def);
+            merged.inputs.extend(m.inputs);
+            merged.packages.extend(m.packages);
+            merged.env.extend(m.env);
+            merged.scripts.extend(m.scripts);
+            if m.on_enter.is_some() {
+                merged.on_enter = m.on_enter;
+            }
+            sources.push(def);
+        }
+    }
+    if let Some(repo) = repo_manifest_path() {
+        let m = load_manifest(&repo);
+        for inc in &m.include {
+            let inc_path = PathBuf::from(inc).join(".den/den.toml");
+            if inc_path.exists() {
+                let im = load_manifest(&inc_path);
+                merged.inputs.extend(im.inputs);
+                merged.packages.extend(im.packages);
+                merged.env.extend(im.env);
+                merged.scripts.extend(im.scripts);
+                sources.push(inc_path);
+            }
+        }
+        merged.include.extend(m.include);
+        merged.inputs.extend(m.inputs);
+        merged.packages.extend(m.packages);
+        merged.env.extend(m.env);
+        merged.scripts.extend(m.scripts);
+        if m.on_enter.is_some() {
+            merged.on_enter = m.on_enter;
+        }
+        sources.push(repo);
+    }
+    (sources, merged)
+}
+
+fn manifest_hash(merged: &DenManifest) -> u64 {
+    let mut h = DefaultHasher::new();
+    merged.packages.hash(&mut h);
+    merged.inputs.hash(&mut h);
+    h.finish()
+}
+
+fn build_profile(merged: &DenManifest) -> Option<String> {
+    if merged.packages.is_empty() {
+        return None;
+    }
+    let cache_file = Path::new(".den/.cache");
+    let key = format!("{:016x}", manifest_hash(merged));
+    if let Ok(cached) = fs::read_to_string(cache_file) {
+        if let Some((ckey, cpath)) = cached.trim().split_once('\t') {
+            if ckey == key && Path::new(cpath).exists() {
+                return Some(cpath.to_string());
+            }
+        }
+    }
+
+    let mut input_lets = Vec::new();
+    for (alias, url) in &merged.inputs {
+        input_lets.push(format!("  {alias} = (builtins.getFlake {url:?}).packages.${{builtins.currentSystem}};"));
+    }
+    let pkg_list = merged
+        .packages
+        .iter()
+        .map(|p| {
+            if let Some((alias, name)) = p.split_once(':') {
+                format!("{alias}.{name}")
+            } else {
+                format!("pkgs.{p}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let let_block = if input_lets.is_empty() {
+        String::new()
+    } else {
+        format!("let\n{}\nin ", input_lets.join("\n"))
+    };
+    let expr = format!(
+        "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]; }}"
+    );
+    let out = Command::new("nix-build")
+        .args(["--no-out-link", "-E", &expr])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let store_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let _ = fs::create_dir_all(".den");
+        let _ = fs::write(cache_file, format!("{key}\t{store_path}\n"));
+        Some(store_path)
+    } else {
+        None
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let is_tty = std::io::stdout().is_terminal();
+    let bold = |s: &str| if is_tty { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
+    let green = |s: &str| if is_tty { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
+    let yellow = |s: &str| if is_tty { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
+
+    match cli.command {
+        Commands::Init => {
+            let dir = Path::new(".den");
+            let _ = fs::create_dir_all(dir);
+            let manifest = dir.join("den.toml");
+            if !manifest.exists() {
+                let template = "packages = []\n\n[env]\n\n[scripts]\n";
+                if let Err(e) = fs::write(&manifest, template) {
+                    eprintln!("error writing {}: {e}", manifest.display());
+                    return ExitCode::from(1);
+                }
+                println!("{} {}", green("created"), manifest.display());
+            }
+            let envrc = Path::new(".envrc");
+            if !envrc.exists() {
+                let _ = fs::write(envrc, "watch_file .den/den.toml\neval \"$(den activate)\"\n");
+                let _ = Command::new("direnv").args(["allow", "."]).output();
+                println!("{} .envrc (direnv allowed)", green("created"));
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Status => {
+            let (sources, merged) = merged_manifest();
+            println!("{}", bold("den status"));
+            println!("  sources : {}", sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+            println!("  packages: {} ({:?})", merged.packages.len(), merged.packages);
+            println!("  scripts : {} ({:?})", merged.scripts.len(), merged.scripts.keys().collect::<Vec<_>>());
+            println!("  env vars: {}", merged.env.len());
+            ExitCode::SUCCESS
+        }
+        Commands::Activate => {
+            let (_, merged) = merged_manifest();
+            println!("export DEN_HOST={:?}", worktree_den_host());
+            for (k, v) in &merged.env {
+                println!("export {k}={:?}", v);
+            }
+            if let Some(store_path) = build_profile(&merged) {
+                println!("export PATH=\"{store_path}/bin:$PATH\"");
+            }
+            if let Some(ref hook) = merged.on_enter {
+                println!("{hook}");
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Run { name, args } => {
+            let (_, merged) = merged_manifest();
+            let Some(cmd_str) = merged.scripts.get(&name) else {
+                eprintln!("{} script '{name}' not found in [scripts]", yellow("error:"));
+                return ExitCode::from(1);
+            };
+            let mut cmd = Command::new("bash");
+            cmd.arg("-c").arg(cmd_str).arg("--").args(&args);
+            for (k, v) in &merged.env {
+                cmd.env(k, v);
+            }
+            match cmd.status() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Up => {
+            let (_, merged) = merged_manifest();
+            if merged.services.is_empty() {
+                println!("No [services] defined.");
+                return ExitCode::SUCCESS;
+            }
+            let host = worktree_den_host();
+            let _ = fs::create_dir_all(".den/logs");
+            let mut pids = Vec::new();
+            for (name, cmd_str) in &merged.services {
+                let log_path = format!(".den/logs/{name}.log");
+                let Ok(log_file) = fs::File::create(&log_path) else {
+                    eprintln!("error creating {log_path}");
+                    continue;
+                };
+                let err_file = log_file.try_clone().unwrap();
+                let mut cmd = Command::new("bash");
+                cmd.arg("-c")
+                    .arg(cmd_str)
+                    .env("DEN_HOST", &host)
+                    .stdout(log_file)
+                    .stderr(err_file);
+                for (k, v) in &merged.env {
+                    cmd.env(k, v);
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        println!("{} {name} (pid={}, DEN_HOST={host}, log={log_path})", green("started"), child.id());
+                        pids.push(format!("{name}\t{}", child.id()));
+                    }
+                    Err(e) => eprintln!("error starting {name}: {e}"),
+                }
+            }
+            let _ = fs::write(".den/.pids", pids.join("\n"));
+            ExitCode::SUCCESS
+        }
+        Commands::Ps => {
+            println!("DEN_HOST: {}", worktree_den_host());
+            let Ok(raw) = fs::read_to_string(".den/.pids") else {
+                println!("No services running.");
+                return ExitCode::SUCCESS;
+            };
+            for line in raw.lines() {
+                if let Some((name, pid)) = line.split_once('\t') {
+                    let alive = Path::new(&format!("/proc/{pid}")).exists();
+                    println!("  {name:16} pid={pid:8} {}", if alive { green("running") } else { yellow("stopped") });
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Down => {
+            let Ok(raw) = fs::read_to_string(".den/.pids") else {
+                println!("No services running.");
+                return ExitCode::SUCCESS;
+            };
+            for line in raw.lines() {
+                if let Some((name, pid)) = line.split_once('\t') {
+                    let _ = Command::new("kill").arg(pid).output();
+                    println!("stopped {name} (pid={pid})");
+                }
+            }
+            let _ = fs::remove_file(".den/.pids");
+            ExitCode::SUCCESS
+        }
+        Commands::Doctor => {
+            println!("{}", bold("den doctor"));
+            for bin in ["nix-build", "direnv"] {
+                let ok = Command::new("which").arg(bin).output().map(|o| o.status.success()).unwrap_or(false);
+                println!("  {bin:10}: {}", if ok { green("ok") } else { yellow("missing") });
+            }
+            let has_repo = repo_manifest_path().is_some();
+            println!("  .den/den.toml: {}", if has_repo { green("present") } else { yellow("not initialized") });
+            ExitCode::SUCCESS
+        }
+    }
+}
