@@ -428,7 +428,7 @@ fn main() -> ExitCode {
                     "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed 2>/dev/null | source; end"
                 ),
                 "nu" => println!(
-                    "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ ^den activate --if-allowed --nu | from json | load-env }} }})"
+                    "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ let out = (^den activate --if-allowed --nu | str trim); if ($out | is-not-empty) {{ $out | from json | load-env }} }} }})"
                 ),
                 other => {
                     eprintln!("unsupported shell '{other}' (use bash, zsh, or nu)");
