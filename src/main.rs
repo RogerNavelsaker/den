@@ -514,16 +514,16 @@ fn main() -> ExitCode {
         Commands::Hook { shell } => {
             match shell.as_str() {
                 "bash" => println!(
-                    "_den_hook() {{ [ -f .den/den.toml ] && den activate --if-allowed 2>/dev/null | source /dev/stdin; }}\nPROMPT_COMMAND=\"_den_hook;${{PROMPT_COMMAND:-}}\""
+                    "_den_hook() {{ [ -f .den/den.toml ] && den activate --if-allowed --async 2>/dev/null | source /dev/stdin; }}\nPROMPT_COMMAND=\"_den_hook;${{PROMPT_COMMAND:-}}\""
                 ),
                 "zsh" => println!(
-                    "_den_hook() {{ [ -f .den/den.toml ] && eval \"$(den activate --if-allowed 2>/dev/null)\"; }}\nprecmd_functions+=(_den_hook)"
+                    "_den_hook() {{ [ -f .den/den.toml ] && eval \"$(den activate --if-allowed --async 2>/dev/null)\"; }}\nprecmd_functions+=(_den_hook)"
                 ),
                 "fish" => println!(
-                    "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed 2>/dev/null | source; end"
+                    "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed --async 2>/dev/null | source; end"
                 ),
                 "nu" => println!(
-                    "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ let out = (^den activate --if-allowed --nu | str trim); if ($out | is-not-empty) {{ $out | from json | load-env }} }} }})"
+                    "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ let out = (^den activate --if-allowed --async --nu | str trim); if ($out | is-not-empty) {{ $out | from json | load-env }} }} }})"
                 ),
                 other => {
                     eprintln!("unsupported shell '{other}' (use bash, zsh, or nu)");
