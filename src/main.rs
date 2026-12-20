@@ -361,31 +361,28 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
             input_lets.push(format!("  {alias} = (builtins.getFlake {effective_url:?}).packages.${{builtins.currentSystem}};"));
         }
     }
-    let pkg_list = merged
-        .packages
-        .iter()
-        .map(|p| {
-            let (base, output) = p.split_once('^').map(|(b, o)| (b, Some(o))).unwrap_or((p.as_str(), None));
-            let (pkg_ref, rev) = base.split_once('@').map(|(b, r)| (b, Some(r))).unwrap_or((base, None));
-            let expr = if let Some((alias, name)) = pkg_ref.split_once('.').or_else(|| pkg_ref.split_once(':')) {
-                if alias == "mv" {
-                    match rev {
-                        Some(r) => format!("({alias}.at {r:?}).{name}"),
-                        None => format!("{alias}.tip.{name}"),
-                    }
-                } else {
-                    format!("{alias}.{name}")
-                }
-            } else {
-                format!("pkgs.{pkg_ref}")
-            };
-            match output {
-                Some(out) => format!("{expr}.{out}"),
-                None => expr,
+    let mut pkg_exprs = Vec::new();
+    for p in &merged.packages {
+        let (base, output) = p.split_once('^').map(|(b, o)| (b, Some(o))).unwrap_or((p.as_str(), None));
+        let (pkg_ref, rev) = base.split_once('@').map(|(b, r)| (b, Some(r))).unwrap_or((base, None));
+        let Some((alias, name)) = pkg_ref.split_once('.').or_else(|| pkg_ref.split_once(':')) else {
+            eprintln!("error: package '{p}' must use '<input>.<pkg>' (e.g. 'nx.{p}')");
+            return None;
+        };
+        let expr = if alias == "mv" || merged.inputs.get(alias).map(|u| u.contains("multiverse")).unwrap_or(false) {
+            match rev {
+                Some(r) => format!("({alias}.at {r:?}).{name}"),
+                None => format!("{alias}.tip.{name}"),
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+        } else {
+            format!("{alias}.{name}")
+        };
+        pkg_exprs.push(match output {
+            Some(out) => format!("{expr}.{out}"),
+            None => expr,
+        });
+    }
+    let pkg_list = pkg_exprs.join(" ");
     let let_block = if input_lets.is_empty() {
         String::new()
     } else {
