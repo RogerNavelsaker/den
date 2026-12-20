@@ -228,9 +228,21 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
         }
     }
 
+    let locked: BTreeMap<String, String> = fs::read_to_string(".den/den.lock")
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default();
     let mut input_lets = Vec::new();
     for (alias, url) in &merged.inputs {
-        input_lets.push(format!("  {alias} = (builtins.getFlake {url:?}).packages.${{builtins.currentSystem}};"));
+        let effective_url = locked
+            .get(alias)
+            .and_then(|meta| {
+                meta.lines()
+                    .find(|l| l.contains("\"url\""))
+                    .and_then(|l| l.split('"').nth(3))
+            })
+            .unwrap_or(url.as_str());
+        input_lets.push(format!("  {alias} = (builtins.getFlake {effective_url:?}).packages.${{builtins.currentSystem}};"));
     }
     let pkg_list = merged
         .packages
