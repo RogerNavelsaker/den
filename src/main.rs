@@ -156,7 +156,6 @@ fn is_agent_or_ci() -> bool {
         "CODEX_CI",
         "PI_CODING_AGENT_DIR",
         "ANTIGRAVITY_CLI",
-        "ORCA_TERMINAL_HANDLE",
     ] {
         if env::var_os(var).is_some() {
             return true;
