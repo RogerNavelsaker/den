@@ -44,6 +44,9 @@ enum Commands {
         /// Output JSON for Nushell `load-env`.
         #[arg(long)]
         nu: bool,
+        /// Build in the background on cache miss so cd never blocks.
+        #[arg(long = "async")]
+        async_build: bool,
     },
     /// Add a package to .den/den.toml.
     Add {
@@ -361,7 +364,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Activate { if_allowed, nu } => {
+        Commands::Activate { if_allowed, nu, async_build } => {
             if if_allowed {
                 let Some(manifest) = repo_manifest_path() else {
                     return ExitCode::SUCCESS;
@@ -376,7 +379,25 @@ fn main() -> ExitCode {
             }
             let (_, merged) = merged_manifest();
             let host = worktree_den_host();
-            let store_path = build_profile(&merged);
+            let store_path = if async_build && !merged.packages.is_empty() {
+                let key = format!("{:016x}", manifest_hash(&merged));
+                let cached = fs::read_to_string(".den/.cache").ok().and_then(|c| {
+                    let (ckey, cpath) = c.trim().split_once('\t')?;
+                    (ckey == key && Path::new(cpath).exists()).then(|| cpath.to_string())
+                });
+                if cached.is_none() {
+                    if let Ok(exe) = env::current_exe() {
+                        let _ = Command::new(exe)
+                            .args(["activate", "--quiet"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    }
+                }
+                cached
+            } else {
+                build_profile(&merged)
+            };
             if nu {
                 let mut map = merged.env.clone();
                 map.insert("DEN_HOST".to_string(), host);
