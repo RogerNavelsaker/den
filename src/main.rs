@@ -393,6 +393,7 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
             }
+            let t0 = std::time::Instant::now();
             let (_, merged) = merged_manifest();
             let host = worktree_den_host();
             let store_path = if async_build && !merged.packages.is_empty() {
@@ -403,7 +404,7 @@ fn main() -> ExitCode {
                 });
                 if cached.is_none() {
                     if !cli.quiet && !is_agent_or_ci() {
-                        eprintln!("den: building environment in background...");
+                        eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
                     }
                     if let Ok(exe) = env::current_exe() {
                         let _ = Command::new(exe)
@@ -417,6 +418,12 @@ fn main() -> ExitCode {
             } else {
                 build_profile(&merged)
             };
+            if !cli.quiet && !is_agent_or_ci() && store_path.is_some() {
+                let ms = t0.elapsed().as_millis();
+                let mut vars: Vec<&str> = vec!["DEN_HOST", "PATH"];
+                vars.extend(merged.env.keys().map(|k| k.as_str()));
+                eprintln!("✓ den: activated in {ms}ms (+{})", vars.join(", +"));
+            }
             if nu {
                 let mut map = merged.env.clone();
                 map.insert("DEN_HOST".to_string(), host);
