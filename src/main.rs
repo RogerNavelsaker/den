@@ -16,6 +16,12 @@ struct Cli {
     /// Suppress non-essential output.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Target the default base environment (~/.config/den/den.toml).
+    #[arg(short = 'D', long = "default", global = true)]
+    use_default: bool,
+    /// Target a specific repository directory.
+    #[arg(short = 'r', long = "repo", global = true)]
+    repo: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -213,6 +219,16 @@ fn repo_manifest_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+fn target_manifest_path(cli: &Cli) -> Option<PathBuf> {
+    if cli.use_default {
+        return default_manifest_path();
+    }
+    if let Some(ref r) = cli.repo {
+        return Some(r.join(".den/den.toml"));
+    }
+    repo_manifest_path()
+}
+
 fn load_manifest(path: &Path) -> DenManifest {
     let Ok(raw) = fs::read_to_string(path) else {
         return DenManifest::default();
@@ -360,6 +376,7 @@ fn main() -> ExitCode {
     let green = |s: &str| if is_tty { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
     let yellow = |s: &str| if is_tty { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
 
+    let target_path = target_manifest_path(&cli);
     match cli.command {
         Commands::Init => {
             let dir = Path::new(".den");
@@ -432,7 +449,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Edit => {
-            let Some(p) = repo_manifest_path() else {
+            let Some(p) = target_path else {
                 eprintln!("{} .den/den.toml not found", yellow("error:"));
                 return ExitCode::from(1);
             };
@@ -584,7 +601,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Add { package } => {
-            let Some(p) = repo_manifest_path() else {
+            let Some(p) = target_path else {
                 eprintln!("{} .den/den.toml not found (run `den init` first)", yellow("error:"));
                 return ExitCode::from(1);
             };
@@ -601,7 +618,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Remove { package } => {
-            let Some(p) = repo_manifest_path() else {
+            let Some(p) = target_path else {
                 eprintln!("{} .den/den.toml not found", yellow("error:"));
                 return ExitCode::from(1);
             };
