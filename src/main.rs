@@ -269,8 +269,9 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
     let expr = format!(
         "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{nix_extra}; }}"
     );
+    let _ = fs::create_dir_all(".den");
     let mut cmd = Command::new("nix-build");
-    cmd.args(["--no-out-link", "-E", &expr]);
+    cmd.args(["--out-link", ".den/.gc-root", "-E", &expr]);
     if !merged.substituters.is_empty() {
         cmd.args(["--option", "extra-substituters", &merged.substituters.join(" ")]);
     }
