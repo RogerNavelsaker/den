@@ -54,6 +54,7 @@ enum Commands {
         shell: String,
     },
     /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
+    #[command(alias = "info")]
     Status {
         /// Output JSON.
         #[arg(long)]
@@ -86,7 +87,14 @@ enum Commands {
     /// Print shell commands to unset den environment variables.
     Deactivate,
     /// Pin [inputs] flake revisions into .den/den.lock.
+    #[command(alias = "update")]
     Lock,
+    /// Run a one-off command inside the stacked den environment.
+    Exec {
+        /// Command and arguments.
+        #[arg(trailing_var_arg = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Show logs for a service started by `den up`.
     Logs {
         /// Service name.
@@ -656,6 +664,27 @@ fn main() -> ExitCode {
                 println!("unset {k}");
             }
             ExitCode::SUCCESS
+        }
+        Commands::Exec { cmd } => {
+            let (_, merged) = merged_manifest();
+            let host = worktree_den_host();
+            let store_path = build_profile(&merged);
+            let mut c = Command::new(&cmd[0]);
+            c.args(&cmd[1..]).env("DEN_HOST", host);
+            for (k, v) in &merged.env {
+                c.env(k, v);
+            }
+            if let Some(sp) = store_path {
+                let cur = env::var("PATH").unwrap_or_default();
+                c.env("PATH", format!("{sp}/bin:{cur}"));
+            }
+            match c.status() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Commands::Lock => {
             let (_, merged) = merged_manifest();
