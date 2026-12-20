@@ -22,9 +22,9 @@ enum Commands {
     Init,
     /// Allow .den/den.toml in the current directory for auto-activation.
     Allow,
-    /// Print shell hook for bash, zsh, or nu (e.g. `eval "$(den hook bash)"`).
+    /// Print shell hook for bash, zsh, fish, or nu (e.g. `eval "$(den hook bash)"`).
     Hook {
-        /// Shell name: bash, zsh, or nu.
+        /// Shell name: bash, zsh, fish, or nu.
         shell: String,
     },
     /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
@@ -263,6 +263,9 @@ fn main() -> ExitCode {
                 ),
                 "zsh" => println!(
                     "_den_hook() {{ [ -f .den/den.toml ] && eval \"$(den activate --if-allowed 2>/dev/null)\"; }}\nprecmd_functions+=(_den_hook)"
+                ),
+                "fish" => println!(
+                    "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed 2>/dev/null | source; end"
                 ),
                 "nu" => println!(
                     "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ ^den activate --if-allowed --nu | from json | load-env }} }})"
