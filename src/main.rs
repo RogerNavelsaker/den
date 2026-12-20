@@ -12,6 +12,9 @@ use std::process::{Command, ExitCode};
 #[derive(Parser, Debug)]
 #[command(name = "den", version, about = "Flox-style stacked Nix + direnv developer environment CLI.")]
 struct Cli {
+    /// Suppress non-essential output.
+    #[arg(short, long, global = true)]
+    quiet: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -28,7 +31,11 @@ enum Commands {
         shell: String,
     },
     /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
-    Status,
+    Status {
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Build/cache the stacked Nix profile and print shell exports for direnv.
     Activate {
         /// Only activate if .den/den.toml is allowed.
@@ -61,11 +68,19 @@ enum Commands {
     /// Start background services from [services] with per-worktree DEN_HOST.
     Up,
     /// Show running/stopped status of [services].
-    Ps,
+    Ps {
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop background services started by `den up`.
     Down,
     /// Diagnose direnv, nix, cache, and manifest health.
-    Doctor,
+    Doctor {
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -318,13 +333,19 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Status => {
+        Commands::Status { json } => {
             let (sources, merged) = merged_manifest();
-            println!("{}", bold("den status"));
-            println!("  sources : {}", sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-            println!("  packages: {} ({:?})", merged.packages.len(), merged.packages);
-            println!("  scripts : {} ({:?})", merged.scripts.len(), merged.scripts.keys().collect::<Vec<_>>());
-            println!("  env vars: {}", merged.env.len());
+            if json {
+                let srcs: Vec<String> = sources.iter().map(|p| format!("{:?}", p.display().to_string())).collect();
+                let pkgs: Vec<String> = merged.packages.iter().map(|p| format!("{:?}", p)).collect();
+                println!("{{\"sources\":[{}],\"packages\":[{}],\"env_count\":{}}}", srcs.join(","), pkgs.join(","), merged.env.len());
+            } else if !cli.quiet {
+                println!("{}", bold("den status"));
+                println!("  sources : {}", sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+                println!("  packages: {} ({:?})", merged.packages.len(), merged.packages);
+                println!("  scripts : {} ({:?})", merged.scripts.len(), merged.scripts.keys().collect::<Vec<_>>());
+                println!("  env vars: {}", merged.env.len());
+            }
             ExitCode::SUCCESS
         }
         Commands::Activate { if_allowed, nu } => {
@@ -470,16 +491,30 @@ fn main() -> ExitCode {
             let _ = fs::write(".den/.pids", pids.join("\n"));
             ExitCode::SUCCESS
         }
-        Commands::Ps => {
-            println!("DEN_HOST: {}", worktree_den_host());
-            let Ok(raw) = fs::read_to_string(".den/.pids") else {
-                println!("No services running.");
-                return ExitCode::SUCCESS;
-            };
-            for line in raw.lines() {
-                if let Some((name, pid)) = line.split_once('\t') {
-                    let alive = Path::new(&format!("/proc/{pid}")).exists();
-                    println!("  {name:16} pid={pid:8} {}", if alive { green("running") } else { yellow("stopped") });
+        Commands::Ps { json } => {
+            let host = worktree_den_host();
+            let raw = fs::read_to_string(".den/.pids").unwrap_or_default();
+            if json {
+                let items: Vec<String> = raw
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(n, p)| {
+                        let alive = Path::new(&format!("/proc/{p}")).exists();
+                        format!("{{\"name\":{n:?},\"pid\":{p},\"running\":{alive}}}")
+                    })
+                    .collect();
+                println!("{{\"den_host\":{host:?},\"services\":[{}]}}", items.join(","));
+            } else if !cli.quiet {
+                println!("DEN_HOST: {host}");
+                if raw.is_empty() {
+                    println!("No services running.");
+                } else {
+                    for line in raw.lines() {
+                        if let Some((name, pid)) = line.split_once('\t') {
+                            let alive = Path::new(&format!("/proc/{pid}")).exists();
+                            println!("  {name:16} pid={pid:8} {}", if alive { green("running") } else { yellow("stopped") });
+                        }
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -498,14 +533,18 @@ fn main() -> ExitCode {
             let _ = fs::remove_file(".den/.pids");
             ExitCode::SUCCESS
         }
-        Commands::Doctor => {
-            println!("{}", bold("den doctor"));
-            for bin in ["nix-build", "direnv"] {
-                let ok = Command::new("which").arg(bin).output().map(|o| o.status.success()).unwrap_or(false);
-                println!("  {bin:10}: {}", if ok { green("ok") } else { yellow("missing") });
-            }
+        Commands::Doctor { json } => {
+            let nix_ok = Command::new("which").arg("nix-build").output().map(|o| o.status.success()).unwrap_or(false);
+            let direnv_ok = Command::new("which").arg("direnv").output().map(|o| o.status.success()).unwrap_or(false);
             let has_repo = repo_manifest_path().is_some();
-            println!("  .den/den.toml: {}", if has_repo { green("present") } else { yellow("not initialized") });
+            if json {
+                println!("{{\"nix_build\":{nix_ok},\"direnv\":{direnv_ok},\"manifest\":{has_repo}}}");
+            } else if !cli.quiet {
+                println!("{}", bold("den doctor"));
+                println!("  nix-build : {}", if nix_ok { green("ok") } else { yellow("missing") });
+                println!("  direnv    : {}", if direnv_ok { green("ok") } else { yellow("missing") });
+                println!("  .den/den.toml: {}", if has_repo { green("present") } else { yellow("not initialized") });
+            }
             ExitCode::SUCCESS
         }
     }
