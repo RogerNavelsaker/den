@@ -25,6 +25,15 @@ enum Commands {
     Init,
     /// Allow .den/den.toml in the current directory for auto-activation.
     Allow,
+    /// Revoke auto-activation for .den/den.toml in the current directory.
+    Revoke,
+    /// Remove .den/.gc-root and .den/.cache in the current directory.
+    Gc,
+    /// Search for packages in nixpkgs.
+    Search {
+        /// Search query.
+        query: String,
+    },
     /// Print shell hook for bash, zsh, fish, or nu (e.g. `eval "$(den hook bash)"`).
     Hook {
         /// Shell name: bash, zsh, fish, or nu.
@@ -338,6 +347,42 @@ fn main() -> ExitCode {
                     println!("{} {}", green("allowed"), p.display());
                     ExitCode::SUCCESS
                 }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Revoke => {
+            let Some(manifest) = repo_manifest_path() else {
+                println!("no .den/den.toml in current directory");
+                return ExitCode::SUCCESS;
+            };
+            if let Some(allow_file) = allow_file_path() {
+                if let Ok(existing) = fs::read_to_string(&allow_file) {
+                    let key = manifest.to_string_lossy();
+                    let filtered: Vec<&str> = existing.lines().filter(|l| *l != key.as_ref()).collect();
+                    let _ = fs::write(&allow_file, format!("{}\n", filtered.join("\n")));
+                    println!("revoked {}", manifest.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Gc => {
+            for p in [".den/.gc-root", ".den/.cache"] {
+                if Path::new(p).exists() {
+                    let _ = fs::remove_file(p);
+                    println!("removed {p}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Search { query } => {
+            let status = Command::new("nix")
+                .args(["search", "nixpkgs", &query])
+                .status();
+            match status {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
                 Err(e) => {
                     eprintln!("error: {e}");
                     ExitCode::from(1)
