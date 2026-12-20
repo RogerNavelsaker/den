@@ -30,7 +30,26 @@ enum Commands {
     /// Show stacked manifests (default + repo), cache state, packages, scripts, and env.
     Status,
     /// Build/cache the stacked Nix profile and print shell exports for direnv.
-    Activate,
+    Activate {
+        /// Only activate if .den/den.toml is allowed.
+        #[arg(long)]
+        if_allowed: bool,
+        /// Output JSON for Nushell `load-env`.
+        #[arg(long)]
+        nu: bool,
+    },
+    /// Add a package to .den/den.toml.
+    Add {
+        /// Package name (e.g. jq or rn:gh-ops).
+        package: String,
+    },
+    /// Pin [inputs] flake revisions into .den/den.lock.
+    Lock,
+    /// Show logs for a service started by `den up`.
+    Logs {
+        /// Service name.
+        service: String,
+    },
     /// Run a named script from [scripts] inside the stacked environment.
     Run {
         /// Script name.
@@ -308,19 +327,93 @@ fn main() -> ExitCode {
             println!("  env vars: {}", merged.env.len());
             ExitCode::SUCCESS
         }
-        Commands::Activate => {
+        Commands::Activate { if_allowed, nu } => {
+            if if_allowed {
+                let Some(manifest) = repo_manifest_path() else {
+                    return ExitCode::SUCCESS;
+                };
+                let allowed = allow_file_path()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .map(|s| s.lines().any(|l| l == manifest.to_string_lossy()))
+                    .unwrap_or(false);
+                if !allowed {
+                    return ExitCode::SUCCESS;
+                }
+            }
             let (_, merged) = merged_manifest();
-            println!("export DEN_HOST={:?}", worktree_den_host());
-            for (k, v) in &merged.env {
-                println!("export {k}={:?}", v);
-            }
-            if let Some(store_path) = build_profile(&merged) {
-                println!("export PATH=\"{store_path}/bin:$PATH\"");
-            }
-            if let Some(ref hook) = merged.on_enter {
-                println!("{hook}");
+            let host = worktree_den_host();
+            let store_path = build_profile(&merged);
+            if nu {
+                let mut map = merged.env.clone();
+                map.insert("DEN_HOST".to_string(), host);
+                if let Some(sp) = store_path {
+                    let cur_path = env::var("PATH").unwrap_or_default();
+                    map.insert("PATH".to_string(), format!("{sp}/bin:{cur_path}"));
+                }
+                let pairs: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{:?}: {:?}", k, v))
+                    .collect();
+                println!("{{{}}}", pairs.join(", "));
+            } else {
+                println!("export DEN_HOST={:?}", host);
+                for (k, v) in &merged.env {
+                    println!("export {k}={:?}", v);
+                }
+                if let Some(sp) = store_path {
+                    println!("export PATH=\"{sp}/bin:$PATH\"");
+                }
+                if let Some(ref hook) = merged.on_enter {
+                    println!("{hook}");
+                }
             }
             ExitCode::SUCCESS
+        }
+        Commands::Add { package } => {
+            let Some(p) = repo_manifest_path() else {
+                eprintln!("{} .den/den.toml not found (run `den init` first)", yellow("error:"));
+                return ExitCode::from(1);
+            };
+            let mut m = load_manifest(&p);
+            if !m.packages.contains(&package) {
+                m.packages.push(package.clone());
+                if let Ok(serialized) = toml::to_string_pretty(&m) {
+                    let _ = fs::write(&p, serialized);
+                    println!("{} {package} to {}", green("added"), p.display());
+                }
+            } else {
+                println!("{package} already in {}", p.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Lock => {
+            let (_, merged) = merged_manifest();
+            let mut locked = BTreeMap::new();
+            for (alias, url) in &merged.inputs {
+                if let Ok(out) = Command::new("nix").args(["flake", "metadata", "--json", url]).output() {
+                    if out.status.success() {
+                        locked.insert(alias.clone(), String::from_utf8_lossy(&out.stdout).trim().to_string());
+                    }
+                }
+            }
+            let _ = fs::create_dir_all(".den");
+            let lock_toml = toml::to_string_pretty(&locked).unwrap_or_default();
+            let _ = fs::write(".den/den.lock", lock_toml);
+            println!("{} .den/den.lock ({} inputs)", green("wrote"), locked.len());
+            ExitCode::SUCCESS
+        }
+        Commands::Logs { service } => {
+            let log_path = format!(".den/logs/{service}.log");
+            match fs::read_to_string(&log_path) {
+                Ok(content) => {
+                    print!("{content}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error reading {log_path}: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Commands::Run { name, args } => {
             let (_, merged) = merged_manifest();
