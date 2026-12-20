@@ -173,11 +173,15 @@ fn manifest_hash(merged: &DenManifest) -> u64 {
     let mut h = DefaultHasher::new();
     merged.packages.hash(&mut h);
     merged.inputs.hash(&mut h);
+    if let Ok(nix_raw) = fs::read_to_string(".den/den.nix") {
+        nix_raw.hash(&mut h);
+    }
     h.finish()
 }
 
 fn build_profile(merged: &DenManifest) -> Option<String> {
-    if merged.packages.is_empty() {
+    let has_den_nix = Path::new(".den/den.nix").exists();
+    if merged.packages.is_empty() && !has_den_nix {
         return None;
     }
     let cache_file = Path::new(".den/.cache");
@@ -211,8 +215,13 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
     } else {
         format!("let\n{}\nin ", input_lets.join("\n"))
     };
+    let nix_extra = if has_den_nix {
+        " ++ (import ./.den/den.nix { inherit pkgs; })"
+    } else {
+        ""
+    };
     let expr = format!(
-        "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]; }}"
+        "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{nix_extra}; }}"
     );
     let mut cmd = Command::new("nix-build");
     cmd.args(["--no-out-link", "-E", &expr]);
