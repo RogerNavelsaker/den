@@ -489,9 +489,12 @@ fn main() -> ExitCode {
             } else {
                 build_profile(&merged)
             };
-            if !cli.quiet && !is_agent_or_ci() && store_path.is_some() {
+            if !cli.quiet && !is_agent_or_ci() {
                 let ms = t0.elapsed().as_millis();
-                let mut vars: Vec<&str> = vec!["DEN_HOST", "PATH"];
+                let mut vars: Vec<&str> = vec!["DEN_HOST"];
+                if store_path.is_some() {
+                    vars.push("PATH");
+                }
                 vars.extend(merged.env.keys().map(|k| k.as_str()));
                 eprintln!("✓ den: activated in {ms}ms (+{})", vars.join(", +"));
             }
