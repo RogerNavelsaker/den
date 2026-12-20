@@ -490,6 +490,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Search { query } => {
+            if let Ok(s) = Command::new("mvs").args(["search", &query]).status() {
+                if s.success() {
+                    return ExitCode::SUCCESS;
+                }
+            }
             let status = Command::new("nix")
                 .args(["search", "nixpkgs", &query])
                 .status();
