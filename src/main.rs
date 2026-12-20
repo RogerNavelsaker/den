@@ -470,10 +470,26 @@ fn main() -> ExitCode {
                 println!("{{\"sources\":[{}],\"packages\":[{}],\"env_count\":{}}}", srcs.join(","), pkgs.join(","), merged.env.len());
             } else if !cli.quiet {
                 println!("{}", bold("den status"));
-                println!("  sources : {}", sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-                println!("  packages: {} ({:?})", merged.packages.len(), merged.packages);
-                println!("  scripts : {} ({:?})", merged.scripts.len(), merged.scripts.keys().collect::<Vec<_>>());
-                println!("  env vars: {}", merged.env.len());
+                println!("  Sources ({}):", sources.len());
+                for s in &sources {
+                    println!("    • {}", s.display());
+                }
+                println!("  Packages ({}):", merged.packages.len());
+                for p in &merged.packages {
+                    println!("    • {p}");
+                }
+                if !merged.scripts.is_empty() {
+                    println!("  Scripts ({}):", merged.scripts.len());
+                    for k in merged.scripts.keys() {
+                        println!("    • {k}");
+                    }
+                }
+                if !merged.env.is_empty() {
+                    println!("  Env ({}):", merged.env.len());
+                    for k in merged.env.keys() {
+                        println!("    • {k}");
+                    }
+                }
             }
             ExitCode::SUCCESS
         }
