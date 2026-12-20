@@ -64,6 +64,10 @@ struct DenManifest {
     #[serde(default)]
     services: BTreeMap<String, String>,
     #[serde(default)]
+    substituters: Vec<String>,
+    #[serde(default)]
+    trusted_public_keys: Vec<String>,
+    #[serde(default)]
     on_enter: Option<String>,
 }
 
@@ -129,6 +133,8 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
             merged.packages.extend(m.packages);
             merged.env.extend(m.env);
             merged.scripts.extend(m.scripts);
+            merged.substituters.extend(m.substituters);
+            merged.trusted_public_keys.extend(m.trusted_public_keys);
             if m.on_enter.is_some() {
                 merged.on_enter = m.on_enter;
             }
@@ -153,6 +159,8 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
         merged.packages.extend(m.packages);
         merged.env.extend(m.env);
         merged.scripts.extend(m.scripts);
+        merged.substituters.extend(m.substituters);
+        merged.trusted_public_keys.extend(m.trusted_public_keys);
         if m.on_enter.is_some() {
             merged.on_enter = m.on_enter;
         }
@@ -206,10 +214,15 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
     let expr = format!(
         "with import <nixpkgs> {{}}; {let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]; }}"
     );
-    let out = Command::new("nix-build")
-        .args(["--no-out-link", "-E", &expr])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("nix-build");
+    cmd.args(["--no-out-link", "-E", &expr]);
+    if !merged.substituters.is_empty() {
+        cmd.args(["--option", "extra-substituters", &merged.substituters.join(" ")]);
+    }
+    if !merged.trusted_public_keys.is_empty() {
+        cmd.args(["--option", "extra-trusted-public-keys", &merged.trusted_public_keys.join(" ")]);
+    }
+    let out = cmd.output().ok()?;
     if out.status.success() {
         let store_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let _ = fs::create_dir_all(".den");
