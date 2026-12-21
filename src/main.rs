@@ -17,8 +17,8 @@ use serde_json::json;
 
 use crate::manifest::{
     add_package_preserving_comments, allow_current_dir, allow_file_path, build_env, den_dir,
-    is_manifest_allowed, merged_manifest_strict, remove_package_preserving_comments,
-    resolve_repo_root, target_manifest_path, DenManifest,
+    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict,
+    remove_package_preserving_comments, resolve_repo_root, target_manifest_path, DenManifest,
 };
 use crate::nix::{build_profile, lock_inputs, read_cached_profile, try_acquire_build_lock};
 use crate::services::{list_services, start_services, stop_services};
@@ -559,6 +559,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Exec { ref cmd } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -635,6 +639,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Run { ref name, ref args } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -666,6 +674,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Up => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {

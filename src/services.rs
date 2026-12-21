@@ -1,6 +1,13 @@
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setsid() -> i32;
+}
 
 use crate::manifest::{build_env, den_dir, DenManifest};
 
@@ -60,9 +67,22 @@ pub fn start_services(
             .envs(&env_map)
             .stdout(log_file)
             .stderr(err_file);
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("error starting {name}: {e}"))?;
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                setsid();
+                Ok(())
+            });
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                for (_, prev_pid, _) in &started {
+                    let _ = Command::new("kill").arg(format!("-{prev_pid}")).output();
+                }
+                return Err(format!("error starting {name}: {e}"));
+            }
+        };
         let pid = child.id();
         pid_lines.push(format!("{name}\t{pid}"));
         started.push((name.clone(), pid, log_path.display().to_string()));
@@ -83,10 +103,15 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
     for line in raw.lines() {
         if let Some((name, pid)) = line.split_once('\t') {
             let ok = Command::new("kill")
-                .arg(pid)
+                .arg(format!("-{pid}"))
                 .output()
                 .map(|o| o.status.success())
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || Command::new("kill")
+                    .arg(pid)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
             results.push((name.to_string(), pid.to_string(), ok));
         }
     }

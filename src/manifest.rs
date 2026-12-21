@@ -229,9 +229,42 @@ pub fn build_env(
 }
 
 pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
-    let bytes = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let hash = stable_hash_hex(&bytes);
+    let mut buf = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    if let Ok(m) = load_manifest_strict(manifest) {
+        let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+        for inc in &m.include {
+            let inc_path = base_dir.join(inc);
+            if let Ok(b) = fs::read(&inc_path) {
+                buf.extend_from_slice(b"\n--inc--\n");
+                buf.extend_from_slice(&b);
+            }
+        }
+        let den_nix = base_dir.join("den.nix");
+        if let Ok(b) = fs::read(&den_nix) {
+            buf.extend_from_slice(b"\n--nix--\n");
+            buf.extend_from_slice(&b);
+        }
+    }
+    let hash = stable_hash_hex(&buf);
     Ok(format!("{}\t{hash}", manifest.display()))
+}
+
+pub fn ensure_repo_allowed(root: Option<&Path>) -> Result<(), String> {
+    let Some(r) = root else {
+        return Ok(());
+    };
+    let manifest = r.join(".den/den.toml");
+    if !manifest.exists() {
+        return Ok(());
+    }
+    if is_manifest_allowed(&manifest)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is not allowed or changed; run 'den allow' to trust",
+            manifest.display()
+        ))
+    }
 }
 
 pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
