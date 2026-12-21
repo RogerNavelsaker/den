@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -197,8 +197,19 @@ fn main() -> ExitCode {
                 }
                 println!("{} {}", green("created"), manifest.display());
             }
+            let envrc = root.as_deref().unwrap_or_else(|| Path::new(".")).join(".envrc");
+            if !envrc.exists() {
+                if let Err(e) = fs::write(&envrc, "eval \"$(den activate --if-allowed --async)\"\n") {
+                    eprintln!("den: warning: {}: {e}", envrc.display());
+                } else {
+                    println!("{} {}", green("created"), envrc.display());
+                }
+            }
             if let Err(e) = allow_current_dir(cli.use_default, cli.repo.as_deref()) {
                 eprintln!("den: warning: {e}");
+            }
+            if envrc.exists() {
+                let _ = Command::new("direnv").arg("allow").arg(&envrc).output();
             }
             if !cli.quiet && !is_agent_or_ci() {
                 println!("⚡︎ {} {} (allowed)", green("initialized"), manifest.display());
@@ -207,6 +218,12 @@ fn main() -> ExitCode {
         }
         Commands::Allow { json } => match allow_current_dir(cli.use_default, cli.repo.as_deref()) {
             Ok(p) => {
+                let envrc = p.parent().and_then(|d| d.parent()).map(|r| r.join(".envrc"));
+                if let Some(ref e) = envrc {
+                    if e.exists() {
+                        let _ = Command::new("direnv").arg("allow").arg(e).output();
+                    }
+                }
                 if json {
                     println!("{}", json!({ "schema_version": 1, "allowed": p.display().to_string() }));
                 } else {
@@ -243,6 +260,12 @@ fn main() -> ExitCode {
                 if let Err(e) = fs::write(&allow_file, body) {
                     eprintln!("error writing {}: {e}", allow_file.display());
                     return ExitCode::from(1);
+                }
+            }
+            let envrc = manifest.parent().and_then(|d| d.parent()).map(|r| r.join(".envrc"));
+            if let Some(ref e) = envrc {
+                if e.exists() {
+                    let _ = Command::new("direnv").arg("deny").arg(e).output();
                 }
             }
             println!("{} {}", yellow("revoked"), manifest.display());
