@@ -464,10 +464,14 @@ fn main() -> ExitCode {
                             if let Some(ref r) = cli.repo {
                                 bg.arg("--repo").arg(r);
                             }
+                            let log_file = fs::File::create(den_dir(root.as_deref()).join("build.log")).ok();
+                            let stderr_cfg = log_file
+                                .map(std::process::Stdio::from)
+                                .unwrap_or_else(std::process::Stdio::null);
                             if let Ok(child) = bg
                                 .args(["activate", "--quiet"])
                                 .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
+                                .stderr(stderr_cfg)
                                 .spawn()
                             {
                                 let _ = fs::write(&lock_path, child.id().to_string());
@@ -833,33 +837,33 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            let mut pc = Command::new("process-compose");
             if has_compose {
-                let env_map = build_env(&merged, &host, store_path.as_deref());
-                let status = Command::new("process-compose")
-                    .args(["up", "-D"])
-                    .current_dir(base_dir)
-                    .envs(&env_map)
-                    .status();
-                return match status {
-                    Ok(s) => exit_code_from_status(s),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            match start_services(&merged, root.as_deref(), &host, store_path.as_deref()) {
-                Ok(started) => {
-                    for (name, pid, log) in started {
-                        println!("{} {name} (pid={pid}, DEN_HOST={host}, log={log})", green("started"));
-                    }
-                    ExitCode::SUCCESS
+                pc.args(["up", "-D"]).current_dir(base_dir);
+            } else {
+                let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+                let mut yaml = String::from("version: \"0.5\"\nprocesses:\n");
+                for (name, cmd_str) in &merged.services {
+                    yaml.push_str(&format!("  {name}:\n    command: {:?}\n", cmd_str));
                 }
-                Err(e) => {
+                if let Err(e) = fs::create_dir_all(den_dir(root.as_deref())) {
                     eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = fs::write(&pc_file, yaml) {
+                    eprintln!("den: {}: {e}", pc_file.display());
+                    return ExitCode::from(1);
+                }
+                pc.args(["up", "-D", "-f"]).arg(&pc_file).current_dir(base_dir);
+            }
+            return match pc.envs(&env_map).status() {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
                     ExitCode::from(1)
                 }
-            }
+            };
         }
         Commands::Ps { json } => {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
