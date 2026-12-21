@@ -170,6 +170,22 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Pass-through to process-compose (-f .den/process-compose.yaml).
+    Services {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pass-through to secretspec.
+    Secrets {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pass-through to just (-f .den/justfile).
+    #[command(alias = "scripts")]
+    Tasks {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Get or set the default/base den manifest (~/.config/den/config.toml).
     Default {
         /// Path to a den.toml or directory containing .den/den.toml.
@@ -840,7 +856,8 @@ fn main() -> ExitCode {
             let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             let mut yaml = String::from("version: \"0.5\"\nprocesses:\n");
             for (name, cmd_str) in &merged.services {
-                yaml.push_str(&format!("  {name}:\n    command: {:?}\n", cmd_str));
+                let q = serde_json::to_string(cmd_str).unwrap_or_else(|_| format!("{cmd_str:?}"));
+                yaml.push_str(&format!("  {name}:\n    command: {q}\n"));
             }
             if let Err(e) = fs::create_dir_all(den_dir(root.as_deref())) {
                 eprintln!("den: {e}");
@@ -964,6 +981,117 @@ fn main() -> ExitCode {
                 );
             }
             if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Commands::Services { args } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let host = worktree_den_host(root.as_deref());
+            let store_path = match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            match Command::new("process-compose")
+                .arg("-f")
+                .arg(&pc_file)
+                .args(&args)
+                .current_dir(base_dir)
+                .envs(&env_map)
+                .status()
+            {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Secrets { args } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let host = worktree_den_host(root.as_deref());
+            let store_path = match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            match Command::new("secretspec")
+                .args(&args)
+                .current_dir(base_dir)
+                .envs(&env_map)
+                .status()
+            {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Tasks { args } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let host = worktree_den_host(root.as_deref());
+            let store_path = match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            let just_file = den_dir(root.as_deref()).join("justfile");
+            match Command::new("just")
+                .arg("-f")
+                .arg(&just_file)
+                .args(&args)
+                .current_dir(base_dir)
+                .envs(&env_map)
+                .status()
+            {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Commands::Default { path } => {
             if let Some(p) = path {
