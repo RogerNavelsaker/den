@@ -56,7 +56,7 @@ pub fn default_manifest_path() -> Option<PathBuf> {
             }
         }
     }
-    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/den.toml"))
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".den/den.toml"))
 }
 
 pub fn allow_file_path() -> Option<PathBuf> {
