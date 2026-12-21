@@ -633,8 +633,21 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let mut c = Command::new(&cmd[0]);
-            c.args(&cmd[1..]).envs(&env_map);
+            let has_secretspec = root
+                .as_deref()
+                .unwrap_or_else(|| Path::new("."))
+                .join("secretspec.toml")
+                .exists();
+            let mut c = if has_secretspec {
+                let mut sc = Command::new("secretspec");
+                sc.arg("run").arg("--").arg(&cmd[0]).args(&cmd[1..]);
+                sc
+            } else {
+                let mut cc = Command::new(&cmd[0]);
+                cc.args(&cmd[1..]);
+                cc
+            };
+            c.envs(&env_map);
             match c.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
@@ -704,10 +717,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let Some(cmd_str) = merged.scripts.get(name) else {
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let has_just = base_dir.join("justfile").exists() || base_dir.join("Justfile").exists();
+            let script_cmd = merged.scripts.get(name);
+            if script_cmd.is_none() && !has_just {
                 eprintln!("{} script '{name}' not found in [scripts]", yellow("error:"));
                 return ExitCode::from(1);
-            };
+            }
             let host = worktree_den_host(root.as_deref());
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
@@ -717,8 +733,16 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(cmd_str).arg("--").args(args).envs(&env_map);
+            let mut cmd = if let Some(cmd_str) = script_cmd {
+                let mut c = Command::new("bash");
+                c.arg("-c").arg(cmd_str).arg("--").args(args);
+                c
+            } else {
+                let mut c = Command::new("just");
+                c.arg(name).args(args);
+                c
+            };
+            cmd.envs(&env_map);
             match cmd.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
@@ -739,8 +763,11 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            if merged.services.is_empty() {
-                println!("No [services] defined.");
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let has_compose = base_dir.join("process-compose.yaml").exists()
+                || base_dir.join("process-compose.yml").exists();
+            if merged.services.is_empty() && !has_compose {
+                println!("No [services] or process-compose.yaml defined.");
                 return ExitCode::SUCCESS;
             }
             let host = worktree_den_host(root.as_deref());
@@ -751,6 +778,20 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if has_compose {
+                let env_map = build_env(&merged, &host, store_path.as_deref());
+                let status = Command::new("process-compose")
+                    .args(["up", "-D"])
+                    .envs(&env_map)
+                    .status();
+                return match status {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             match start_services(&merged, root.as_deref(), &host, store_path.as_deref()) {
                 Ok(started) => {
                     for (name, pid, log) in started {
