@@ -1078,6 +1078,17 @@ fn main() -> ExitCode {
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
             let just_file = den_dir(root.as_deref()).join("justfile");
+            if !merged.scripts.is_empty() {
+                let mut jf = String::new();
+                for (k, v) in &merged.scripts {
+                    jf.push_str(&format!("{k} *args:\n    {v}\n\n"));
+                }
+                let _ = fs::create_dir_all(den_dir(root.as_deref()));
+                if let Err(e) = fs::write(&just_file, jf) {
+                    eprintln!("den: {}: {e}", just_file.display());
+                    return ExitCode::from(1);
+                }
+            }
             match Command::new("just")
                 .arg("-f")
                 .arg(&just_file)
