@@ -250,11 +250,16 @@ fn target_manifest_path(cli: &Cli) -> Option<PathBuf> {
     repo_manifest_path()
 }
 
+fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn load_manifest(path: &Path) -> DenManifest {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return DenManifest::default();
-    };
-    toml::from_str(&raw).unwrap_or_default()
+    load_manifest_strict(path).unwrap_or_else(|e| {
+        eprintln!("den: warning: {e}");
+        DenManifest::default()
+    })
 }
 
 fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
@@ -680,11 +685,21 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Add { package } => {
+            if !package.contains('.') && !package.contains(':') {
+                eprintln!("{} package '{package}' must use '<input>.<pkg>' (e.g. 'nx.{package}')", yellow("error:"));
+                return ExitCode::from(1);
+            }
             let Some(p) = target_path else {
                 eprintln!("{} .den/den.toml not found (run `den init` first)", yellow("error:"));
                 return ExitCode::from(1);
             };
-            let mut m = load_manifest(&p);
+            let mut m = match load_manifest_strict(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{} {e}", yellow("error:"));
+                    return ExitCode::from(1);
+                }
+            };
             if !m.packages.contains(&package) {
                 m.packages.push(package.clone());
                 if let Ok(serialized) = toml::to_string_pretty(&m) {
@@ -701,7 +716,13 @@ fn main() -> ExitCode {
                 eprintln!("{} .den/den.toml not found", yellow("error:"));
                 return ExitCode::from(1);
             };
-            let mut m = load_manifest(&p);
+            let mut m = match load_manifest_strict(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{} {e}", yellow("error:"));
+                    return ExitCode::from(1);
+                }
+            };
             let before = m.packages.len();
             m.packages.retain(|x| x != &package);
             if m.packages.len() < before {
