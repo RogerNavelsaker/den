@@ -333,7 +333,7 @@ fn main() -> ExitCode {
         }
         Commands::Search { query, json } => {
             let mut mvs_cmd = Command::new("mvs");
-            mvs_cmd.args(["search", &query]);
+            mvs_cmd.args(["query", "search", &query]);
             if json {
                 mvs_cmd.arg("--json");
             }
@@ -523,7 +523,7 @@ fn main() -> ExitCode {
         Commands::Add { package, search, json } => {
             if search {
                 let mut mvs_cmd = Command::new("mvs");
-                mvs_cmd.args(["search", &package]);
+                mvs_cmd.args(["query", "search", &package]);
                 if json {
                     mvs_cmd.arg("--json");
                 }
