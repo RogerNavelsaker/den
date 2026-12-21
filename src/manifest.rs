@@ -128,7 +128,12 @@ fn load_with_includes(
     let m = load_manifest_strict(path)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     for inc in &m.include {
-        let inc_path = base_dir.join(inc);
+        let raw_inc = base_dir.join(inc);
+        let inc_path = if raw_inc.is_dir() {
+            raw_inc.join(".den/den.toml")
+        } else {
+            raw_inc
+        };
         if inc_path.exists() {
             load_with_includes(&inc_path, merged, visited)?;
         } else {
