@@ -78,7 +78,7 @@ pub fn start_services(
             Ok(c) => c,
             Err(e) => {
                 for (_, prev_pid, _) in &started {
-                    let _ = Command::new("kill").arg(format!("-{prev_pid}")).output();
+                    let _ = Command::new("kill").args(["--", &format!("-{prev_pid}")]).output();
                 }
                 return Err(format!("error starting {name}: {e}"));
             }
@@ -103,7 +103,7 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
     for line in raw.lines() {
         if let Some((name, pid)) = line.split_once('\t') {
             let ok = Command::new("kill")
-                .arg(format!("-{pid}"))
+                .args(["--", &format!("-{pid}")])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)

@@ -325,15 +325,17 @@ fn main() -> ExitCode {
             if json {
                 mvs_cmd.arg("--json");
             }
-            let status = mvs_cmd.status().or_else(|_| {
-                let mut nix_cmd = Command::new("nix");
-                nix_cmd.args(["search", "nixpkgs", &query]);
-                if json {
-                    nix_cmd.arg("--json");
+            if let Ok(s) = mvs_cmd.status() {
+                if s.success() {
+                    return ExitCode::SUCCESS;
                 }
-                nix_cmd.status()
-            });
-            match status {
+            }
+            let mut nix_cmd = Command::new("nix");
+            nix_cmd.args(["search", "nixpkgs", &query]);
+            if json {
+                nix_cmd.arg("--json");
+            }
+            match nix_cmd.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -742,7 +744,7 @@ fn main() -> ExitCode {
                 c.arg(name).args(args);
                 c
             };
-            cmd.envs(&env_map);
+            cmd.current_dir(base_dir).envs(&env_map);
             match cmd.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
@@ -806,6 +808,21 @@ fn main() -> ExitCode {
             }
         }
         Commands::Ps { json } => {
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
+                let mut pc = Command::new("process-compose");
+                pc.args(["process", "list"]);
+                if json {
+                    pc.args(["--output", "json"]);
+                }
+                return match pc.status() {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let host = worktree_den_host(root.as_deref());
             let svcs = list_services(root.as_deref());
             if json {
@@ -829,26 +846,40 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Down => match stop_services(root.as_deref()) {
-            Ok(stopped) => {
-                if stopped.is_empty() {
-                    println!("No services running.");
-                } else {
-                    for (name, pid, ok) in stopped {
-                        if ok {
-                            println!("stopped {name} (pid={pid})");
-                        } else {
-                            eprintln!("{} failed to stop {name} (pid={pid})", yellow("warning:"));
+        Commands::Down => {
+            let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
+                return match Command::new("process-compose").arg("down").status() {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            match stop_services(root.as_deref()) {
+                Ok(stopped) => {
+                    let mut all_ok = true;
+                    if stopped.is_empty() {
+                        println!("No services running.");
+                    } else {
+                        for (name, pid, ok) in stopped {
+                            if ok {
+                                println!("stopped {name} (pid={pid})");
+                            } else {
+                                all_ok = false;
+                                eprintln!("{} failed to stop {name} (pid={pid})", yellow("warning:"));
+                            }
                         }
                     }
+                    if all_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
                 }
-                ExitCode::SUCCESS
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("den: {e}");
-                ExitCode::from(1)
-            }
-        },
+        }
         Commands::Doctor { json } => {
             let nix_ok = Command::new("nix")
                 .arg("--version")
