@@ -371,6 +371,11 @@ fn build_profile(merged: &DenManifest) -> Option<String> {
         };
         let expr = if alias == "mv" || merged.inputs.get(alias).map(|u| u.contains("multiverse")).unwrap_or(false) {
             match rev {
+                Some(r) if r.starts_with("daysBehind:") => {
+                    let rest = r.trim_start_matches("daysBehind:");
+                    let (d, anchor) = rest.split_once(':').unwrap_or((rest, "2026-12-20"));
+                    format!("({alias}.daysBehind {anchor:?} {d}).{name}")
+                }
                 Some(r) => format!("({alias}.at {r:?}).{name}"),
                 None => format!("{alias}.tip.{name}"),
             }
