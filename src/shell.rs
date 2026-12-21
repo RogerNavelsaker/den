@@ -76,7 +76,7 @@ pub fn worktree_den_host(root: Option<&Path>) -> String {
             .unwrap_or_default(),
     };
     let hex = stable_hash_hex(path_str.as_bytes());
-    let v = u64::from_str_radix(&hex, 16).unwrap_or(0);
+    let v = u64::from_str_radix(&hex[..16], 16).unwrap_or(0);
     let o3 = ((v >> 8) % 250) + 1;
     let o4 = (v % 250) + 1;
     format!("127.0.{o3}.{o4}")
