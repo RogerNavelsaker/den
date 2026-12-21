@@ -100,6 +100,7 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
     }
     let raw = fs::read_to_string(&pids_path).map_err(|e| format!("{}: {e}", pids_path.display()))?;
     let mut results = Vec::new();
+    let mut remaining = Vec::new();
     for line in raw.lines() {
         if let Some((name, pid)) = line.split_once('\t') {
             let ok = Command::new("kill")
@@ -112,9 +113,17 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
+            if !ok {
+                remaining.push(line.to_string());
+            }
             results.push((name.to_string(), pid.to_string(), ok));
         }
     }
-    fs::remove_file(&pids_path).map_err(|e| format!("{}: {e}", pids_path.display()))?;
+    if remaining.is_empty() {
+        fs::remove_file(&pids_path).map_err(|e| format!("{}: {e}", pids_path.display()))?;
+    } else {
+        fs::write(&pids_path, remaining.join("\n"))
+            .map_err(|e| format!("{}: {e}", pids_path.display()))?;
+    }
     Ok(results)
 }

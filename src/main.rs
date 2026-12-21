@@ -459,7 +459,14 @@ fn main() -> ExitCode {
                             eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
                         }
                         if let Ok(exe) = env::current_exe() {
-                            let _ = Command::new(exe)
+                            let mut bg = Command::new(exe);
+                            if cli.use_default {
+                                bg.arg("--default");
+                            }
+                            if let Some(ref r) = cli.repo {
+                                bg.arg("--repo").arg(r);
+                            }
+                            let _ = bg
                                 .args(["activate", "--quiet"])
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
@@ -784,6 +791,7 @@ fn main() -> ExitCode {
                 let env_map = build_env(&merged, &host, store_path.as_deref());
                 let status = Command::new("process-compose")
                     .args(["up", "-D"])
+                    .current_dir(base_dir)
                     .envs(&env_map)
                     .status();
                 return match status {
@@ -811,7 +819,7 @@ fn main() -> ExitCode {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
                 let mut pc = Command::new("process-compose");
-                pc.args(["process", "list"]);
+                pc.args(["process", "list"]).current_dir(base_dir);
                 if json {
                     pc.args(["--output", "json"]);
                 }
@@ -849,7 +857,7 @@ fn main() -> ExitCode {
         Commands::Down => {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
-                return match Command::new("process-compose").arg("down").status() {
+                return match Command::new("process-compose").arg("down").current_dir(base_dir).status() {
                     Ok(s) => exit_code_from_status(s),
                     Err(e) => {
                         eprintln!("error: {e}");

@@ -253,8 +253,20 @@ pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf>
     let base_dir = den_dir(root);
     let _ = fs::create_dir_all(&base_dir);
     let lock_path = base_dir.join("build.lock");
+    if lock_path.exists() {
+        if let Ok(pid) = fs::read_to_string(&lock_path) {
+            let pid = pid.trim();
+            if !pid.is_empty() && !crate::services::is_pid_alive(pid) {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+    }
     match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-        Ok(_) => Some(lock_path),
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = write!(f, "{}", std::process::id());
+            Some(lock_path)
+        }
         Err(_) => None,
     }
 }
