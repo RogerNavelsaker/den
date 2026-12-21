@@ -69,15 +69,18 @@ pub fn split_pkg_ref(pkg_ref: &str) -> Option<(&str, &str)> {
 
 pub fn extract_locked_url(meta_json: &str) -> Option<String> {
     let v: Value = serde_json::from_str(meta_json).ok()?;
-    v.get("url")
+    let base = v
+        .get("locked")
+        .and_then(|l| l.get("url"))
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            v.get("locked")
-                .and_then(|l| l.get("url"))
-                .and_then(|u| u.as_str())
-                .map(|s| s.to_string())
-        })
+        .or_else(|| v.get("url").and_then(|u| u.as_str()))?;
+    if let Some(rev) = v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()) {
+        if !base.contains(rev) {
+            let sep = if base.contains('?') { '&' } else { '?' };
+            return Some(format!("{base}{sep}rev={rev}"));
+        }
+    }
+    Some(base.to_string())
 }
 
 fn extract_original_url(meta_json: &str) -> Option<String> {
