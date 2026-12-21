@@ -1,0 +1,306 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use toml_edit::{Array, DocumentMut, Item, Value};
+
+use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenManifest {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub scripts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
+    #[serde(default)]
+    pub substituters: Vec<String>,
+    #[serde(default)]
+    pub trusted_public_keys: Vec<String>,
+    #[serde(default)]
+    pub allow_unfree: bool,
+    #[serde(default)]
+    pub on_enter: Option<String>,
+    #[serde(default)]
+    pub on_leave: Option<String>,
+}
+
+pub fn default_manifest_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/den.toml"))
+}
+
+pub fn allow_file_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/allowed"))
+}
+
+pub fn repo_manifest_path() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    for dir in cwd.ancestors() {
+        let p = dir.join(".den/den.toml");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathBuf> {
+    if use_default {
+        return None;
+    }
+    if let Some(r) = repo {
+        return Some(r.to_path_buf());
+    }
+    repo_manifest_path().and_then(|p| p.parent()?.parent().map(|d| d.to_path_buf()))
+}
+
+pub fn den_dir(root: Option<&Path>) -> PathBuf {
+    match root {
+        Some(r) => r.join(".den"),
+        None => PathBuf::from(".den"),
+    }
+}
+
+pub fn target_manifest_path(use_default: bool, repo: Option<&Path>) -> Option<PathBuf> {
+    if use_default {
+        return default_manifest_path();
+    }
+    if let Some(r) = repo {
+        return Some(r.join(".den/den.toml"));
+    }
+    repo_manifest_path()
+}
+
+pub fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let m: DenManifest = toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    for k in m.env.keys() {
+        if !is_valid_env_key(k) {
+            return Err(format!("{}: invalid env key '{k}'", path.display()));
+        }
+    }
+    for s in m.services.keys() {
+        if !is_valid_service_name(s) {
+            return Err(format!("{}: invalid service name '{s}'", path.display()));
+        }
+    }
+    Ok(m)
+}
+
+pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
+    dst.inputs.extend(src.inputs);
+    dst.packages.extend(src.packages);
+    dst.env.extend(src.env);
+    dst.scripts.extend(src.scripts);
+    dst.services.extend(src.services);
+    dst.substituters.extend(src.substituters);
+    dst.trusted_public_keys.extend(src.trusted_public_keys);
+    if src.allow_unfree {
+        dst.allow_unfree = true;
+    }
+    if src.on_enter.is_some() {
+        dst.on_enter = src.on_enter;
+    }
+    if src.on_leave.is_some() {
+        dst.on_leave = src.on_leave;
+    }
+}
+
+fn load_with_includes(
+    path: &Path,
+    merged: &mut DenManifest,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let m = load_manifest_strict(path)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for inc in &m.include {
+        let inc_path = base_dir.join(inc);
+        if inc_path.exists() {
+            load_with_includes(&inc_path, merged, visited)?;
+        } else {
+            return Err(format!("{}: included file '{}' not found", path.display(), inc_path.display()));
+        }
+    }
+    merge_into(merged, m);
+    Ok(())
+}
+
+pub fn merged_manifest_strict(
+    use_default: bool,
+    repo: Option<&Path>,
+) -> Result<(Vec<PathBuf>, DenManifest), String> {
+    let mut sources = Vec::new();
+    let mut merged = DenManifest::default();
+    let mut visited = BTreeSet::new();
+
+    if let Some(def) = default_manifest_path() {
+        if def.exists() {
+            load_with_includes(&def, &mut merged, &mut visited)?;
+            sources.push(def);
+        }
+    }
+
+    if let Some(root) = resolve_repo_root(use_default, repo) {
+        let repo_manifest = root.join(".den/den.toml");
+        if repo_manifest.exists() {
+            load_with_includes(&repo_manifest, &mut merged, &mut visited)?;
+            sources.push(repo_manifest);
+        }
+    }
+
+    Ok((sources, merged))
+}
+
+pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
+    let mut buf = String::new();
+    buf.push_str(env::consts::OS);
+    buf.push('/');
+    buf.push_str(env::consts::ARCH);
+    buf.push('\n');
+    for (k, v) in &merged.inputs {
+        buf.push_str("in:");
+        buf.push_str(k);
+        buf.push('=');
+        buf.push_str(v);
+        buf.push('\n');
+    }
+    for p in &merged.packages {
+        buf.push_str("pkg:");
+        buf.push_str(p);
+        buf.push('\n');
+    }
+    for s in &merged.substituters {
+        buf.push_str("sub:");
+        buf.push_str(s);
+        buf.push('\n');
+    }
+    for k in &merged.trusted_public_keys {
+        buf.push_str("key:");
+        buf.push_str(k);
+        buf.push('\n');
+    }
+    buf.push_str(if merged.allow_unfree { "unfree:1\n" } else { "unfree:0\n" });
+    let base = den_dir(root);
+    if let Ok(lock) = fs::read_to_string(base.join("den.lock")) {
+        buf.push_str("lock:");
+        buf.push_str(&lock);
+    }
+    if let Ok(nix) = fs::read_to_string(base.join("den.nix")) {
+        buf.push_str("nix:");
+        buf.push_str(&nix);
+    }
+    stable_hash_hex(buf.as_bytes())
+}
+
+pub fn build_env(
+    merged: &DenManifest,
+    host: &str,
+    store_path: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in &merged.env {
+        out.insert(k.clone(), v.clone());
+    }
+    out.insert("DEN_HOST".to_string(), host.to_string());
+    if let Some(sp) = store_path {
+        let cur_path = env::var("PATH").unwrap_or_default();
+        let bin_dir = format!("{sp}/bin");
+        if cur_path.is_empty() {
+            out.insert("PATH".to_string(), bin_dir);
+        } else if !cur_path.split(':').any(|p| p == bin_dir) {
+            out.insert("PATH".to_string(), format!("{bin_dir}:{cur_path}"));
+        }
+    }
+    out
+}
+
+pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
+    let bytes = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let hash = stable_hash_hex(&bytes);
+    Ok(format!("{}\t{hash}", manifest.display()))
+}
+
+pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
+    let root = resolve_repo_root(use_default, repo)
+        .ok_or_else(|| ".den/den.toml not found".to_string())?;
+    let manifest = root.join(".den/den.toml");
+    if !manifest.exists() {
+        return Err(format!("{} not found", manifest.display()));
+    }
+    let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    if let Some(parent) = allow_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let entry = manifest_allow_entry(&manifest)?;
+    let prefix = format!("{}\t", manifest.display());
+    let manifest_str = manifest.display().to_string();
+    let existing = fs::read_to_string(&allow_file).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.is_empty() && *l != manifest_str && !l.starts_with(&prefix))
+        .map(|s| s.to_string())
+        .collect();
+    lines.push(entry);
+    fs::write(&allow_file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+pub fn is_manifest_allowed(manifest: &Path) -> Result<bool, String> {
+    let allow_file = match allow_file_path() {
+        Some(p) => p,
+        None => return Ok(false),
+    };
+    let content = fs::read_to_string(&allow_file).unwrap_or_default();
+    let expected = manifest_allow_entry(manifest)?;
+    Ok(content.lines().any(|l| l == expected))
+}
+
+pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !doc.contains_key("packages") {
+        doc["packages"] = Item::Value(Value::Array(Array::new()));
+    }
+    let arr = doc["packages"]
+        .as_array_mut()
+        .ok_or_else(|| format!("{}: 'packages' is not an array", path.display()))?;
+    if arr.iter().any(|v| v.as_str() == Some(package)) {
+        return Ok(false);
+    }
+    arr.push(package);
+    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
+
+pub fn remove_package_preserving_comments(path: &Path, package: &str) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(arr) = doc.get_mut("packages").and_then(|i| i.as_array_mut()) else {
+        return Ok(false);
+    };
+    let before = arr.len();
+    arr.retain(|v| v.as_str() != Some(package));
+    if arr.len() == before {
+        return Ok(false);
+    }
+    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
