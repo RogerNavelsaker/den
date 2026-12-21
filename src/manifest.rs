@@ -358,6 +358,12 @@ fn append_allow_bytes(
 pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
     let mut buf = Vec::new();
     let mut visited = BTreeSet::new();
+    if let Some(def) = default_manifest_path() {
+        if def.exists() && def != manifest {
+            append_allow_bytes(&def, &mut buf, &mut visited)?;
+            buf.extend_from_slice(b"\n--repo--\n");
+        }
+    }
     append_allow_bytes(manifest, &mut buf, &mut visited)?;
     let hash = stable_hash_hex(&buf);
     Ok(format!("{}\t{hash}", manifest.display()))
