@@ -339,6 +339,14 @@ fn append_allow_bytes(
             buf.extend_from_slice(b"\n--lock--\n");
             buf.extend_from_slice(&b);
         }
+        for rel in ["justfile", "process-compose.yaml", "secretspec.toml"] {
+            let p = base_dir.join(rel);
+            if p.exists() {
+                let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                buf.extend_from_slice(b"\n--den-extra--\n");
+                buf.extend_from_slice(&b);
+            }
+        }
         if let Some(repo_root) = base_dir.parent() {
             for name in ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml", ".envrc"] {
                 let path = repo_root.join(name);
