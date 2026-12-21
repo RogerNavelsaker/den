@@ -112,12 +112,7 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
                 .args(["--", &format!("-{pid}")])
                 .output()
                 .map(|o| o.status.success())
-                .unwrap_or(false)
-                || Command::new("kill")
-                    .arg(pid)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                .unwrap_or(false);
             if !ok {
                 remaining.push(line.to_string());
             }

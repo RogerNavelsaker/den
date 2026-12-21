@@ -3,7 +3,6 @@ mod nix;
 mod services;
 mod shell;
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
@@ -17,7 +16,7 @@ use serde_json::json;
 
 use crate::manifest::{
     add_package_preserving_comments, allow_current_dir, allow_file_path, build_env,
-    default_config_path, default_manifest_path, den_dir, ensure_repo_allowed, is_manifest_allowed,
+    default_config_path, default_manifest_path, den_dir, ensure_repo_allowed,
     merged_manifest_strict, remove_package_preserving_comments, resolve_repo_root,
     target_manifest_path,
 };
@@ -427,14 +426,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Activate {
-            if_allowed: _,
+            if_allowed,
             nu,
             fish,
             json,
             async_build,
         } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                eprintln!("den: {e}");
+                if !if_allowed {
+                    eprintln!("den: {e}");
+                }
                 return ExitCode::from(3);
             }
             let t0 = std::time::Instant::now();
@@ -446,7 +447,9 @@ fn main() -> ExitCode {
                 }
             };
             let host = worktree_den_host(root.as_deref());
-            let store_path = if async_build && !merged.packages.is_empty() {
+            let has_profile_inputs =
+                !merged.packages.is_empty() || den_dir(root.as_deref()).join("den.nix").exists();
+            let store_path = if async_build && has_profile_inputs {
                 let cached = read_cached_profile(&merged, root.as_deref());
                 if cached.is_none() {
                     if let Some(lock_path) = try_acquire_build_lock(root.as_deref()) {

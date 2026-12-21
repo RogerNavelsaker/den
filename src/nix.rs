@@ -393,7 +393,7 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
     }
     for k in locked.keys() {
-        if k != "nixpkgs" && !merged.inputs.contains_key(k) {
+        if k != "nixpkgs" && k != "mvs_solve" && !merged.inputs.contains_key(k) {
             issues.push(format!("stale:{k}"));
         }
     }
