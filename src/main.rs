@@ -80,7 +80,11 @@ enum Commands {
     /// Remove .den/.gc-root and .den/.cache to free Nix store space.
     Gc,
     /// Search Nix packages (via mvs or nix search).
-    Search { query: String },
+    Search {
+        query: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the target den.toml in $EDITOR.
     Edit,
     /// Generate shell completions (bash, zsh, fish, nu).
@@ -315,11 +319,20 @@ fn main() -> ExitCode {
             println!("{} {} gc-root and cache", green("removed"), base_dir.display());
             ExitCode::SUCCESS
         }
-        Commands::Search { query } => {
-            let status = Command::new("mvs")
-                .args(["search", &query])
-                .status()
-                .or_else(|_| Command::new("nix").args(["search", "nixpkgs", &query]).status());
+        Commands::Search { query, json } => {
+            let mut mvs_cmd = Command::new("mvs");
+            mvs_cmd.args(["search", &query]);
+            if json {
+                mvs_cmd.arg("--json");
+            }
+            let status = mvs_cmd.status().or_else(|_| {
+                let mut nix_cmd = Command::new("nix");
+                nix_cmd.args(["search", "nixpkgs", &query]);
+                if json {
+                    nix_cmd.arg("--json");
+                }
+                nix_cmd.status()
+            });
             match status {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
