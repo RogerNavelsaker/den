@@ -468,7 +468,11 @@ fn main() -> ExitCode {
                                 .spawn()
                             {
                                 let _ = fs::write(&lock_path, child.id().to_string());
+                            } else {
+                                let _ = fs::remove_file(&lock_path);
                             }
+                        } else {
+                            let _ = fs::remove_file(&lock_path);
                         }
                     }
                 }

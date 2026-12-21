@@ -103,6 +103,11 @@ pub fn stop_services(root: Option<&Path>) -> Result<Vec<(String, String, bool)>,
     let mut remaining = Vec::new();
     for line in raw.lines() {
         if let Some((name, pid)) = line.split_once('\t') {
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                remaining.push(line.to_string());
+                results.push((name.to_string(), pid.to_string(), false));
+                continue;
+            }
             let ok = Command::new("kill")
                 .args(["--", &format!("-{pid}")])
                 .output()
