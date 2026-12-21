@@ -217,9 +217,12 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     };
 
     let base_pkgs = if let Some(np_url) = locked.get("nixpkgs").and_then(|m| extract_locked_url(m)) {
-        format!("with (builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}; ", nix_str_escape(&np_url))
+        format!(
+            "let pkgs = (builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}; in with pkgs; ",
+            nix_str_escape(&np_url)
+        )
     } else {
-        "with import <nixpkgs> {}; ".to_string()
+        "let pkgs = import <nixpkgs> {}; in with pkgs; ".to_string()
     };
 
     let expr = format!(
@@ -329,6 +332,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
             alias.clone(),
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
         );
+        locked.insert(format!("url:{alias}"), url.clone());
     }
     if !locked.contains_key("nixpkgs") {
         if let Ok(out) = Command::new("nix")
