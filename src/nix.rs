@@ -3,9 +3,17 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::Command;
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 use crate::manifest::{den_dir, manifest_hash_hex, DenManifest};
+use crate::shell::{format_duration, is_agent_or_ci};
 
 pub fn nix_str_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
@@ -197,7 +205,37 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
             &merged.trusted_public_keys.join(" "),
         ]);
     }
-    let out = cmd.output().map_err(|e| format!("failed to run nix: {e}"))?;
+    let done = Arc::new(AtomicBool::new(false));
+    let show_spinner = std::io::IsTerminal::is_terminal(&std::io::stderr()) && !is_agent_or_ci();
+    let spinner_handle = if show_spinner {
+        let done_flag = Arc::clone(&done);
+        let count = merged.packages.len();
+        Some(thread::spawn(move || {
+            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let start = Instant::now();
+            let mut idx = 0usize;
+            while !done_flag.load(Ordering::Relaxed) {
+                eprint!(
+                    "\r{} den: building {} packages ({})...",
+                    frames[idx % frames.len()],
+                    count,
+                    format_duration(start.elapsed())
+                );
+                idx += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            eprint!("\r\x1b[2K");
+        }))
+    } else {
+        None
+    };
+
+    let out = cmd.output().map_err(|e| format!("failed to run nix: {e}"));
+    done.store(true, Ordering::Relaxed);
+    if let Some(h) = spinner_handle {
+        let _ = h.join();
+    }
+    let out = out?;
     if out.status.success() {
         let store_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let key = manifest_hash_hex(merged, root);

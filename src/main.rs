@@ -72,7 +72,10 @@ enum Commands {
         json: bool,
     },
     /// Revoke allow-list trust for the current directory's .den/den.toml.
+    #[command(alias = "deny")]
     Revoke,
+    /// Clear cached profile and rebuild.
+    Reload,
     /// Remove .den/.gc-root and .den/.cache to free Nix store space.
     Gc,
     /// Search Nix packages (via mvs or nix search).
@@ -97,6 +100,8 @@ enum Commands {
         nu: bool,
         #[arg(long)]
         fish: bool,
+        #[arg(long)]
+        json: bool,
         #[arg(long = "async")]
         async_build: bool,
     },
@@ -237,6 +242,32 @@ fn main() -> ExitCode {
             println!("{} {}", yellow("revoked"), manifest.display());
             ExitCode::SUCCESS
         }
+        Commands::Reload => {
+            let cache_file = den_dir(root.as_deref()).join(".cache");
+            if cache_file.exists() {
+                if let Err(e) = fs::remove_file(&cache_file) {
+                    eprintln!("error removing {}: {e}", cache_file.display());
+                    return ExitCode::from(1);
+                }
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => {
+                    println!("{} {}", green("reloaded"), sp.as_deref().unwrap_or("empty profile"));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Commands::Gc => {
             let base_dir = den_dir(root.as_deref());
             for rel in [".gc-root", ".cache"] {
@@ -337,6 +368,7 @@ fn main() -> ExitCode {
             if_allowed,
             nu,
             fish,
+            json,
             async_build,
         } => {
             if if_allowed {
@@ -406,7 +438,9 @@ fn main() -> ExitCode {
                 eprintln!("✓ den: activated in {dur}");
             }
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            if nu {
+            if json {
+                println!("{}", json!({ "schema_version": 1, "env": env_map }));
+            } else if nu {
                 println!("{}", serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string()));
             } else if fish {
                 for (k, v) in &env_map {
