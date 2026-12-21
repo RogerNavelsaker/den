@@ -21,7 +21,7 @@ use crate::manifest::{
     target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
-use crate::services::{list_services, start_services, stop_services};
+use crate::services::{list_services, stop_services};
 use crate::shell::{
     exit_code_from_status, format_duration, is_agent_or_ci, shell_quote, worktree_den_host,
 };
@@ -630,6 +630,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Deactivate { fish } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
