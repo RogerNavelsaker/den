@@ -80,6 +80,15 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
         })
 }
 
+fn extract_original_url(meta_json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(meta_json).ok()?;
+    v.get("original")
+        .and_then(|o| o.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| extract_locked_url(meta_json))
+}
+
 pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<String> {
     let base_dir = den_dir(root);
     let cache_file = base_dir.join(".cache");
@@ -376,6 +385,13 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         .filter(|k| !locked.contains_key(*k))
         .map(|k| format!("missing:{k}"))
         .collect();
+    for (alias, url) in &merged.inputs {
+        if let Some(locked_url) = locked.get(alias).and_then(|meta| extract_original_url(meta)) {
+            if &locked_url != url {
+                issues.push(format!("drift:{alias}"));
+            }
+        }
+    }
     for k in locked.keys() {
         if k != "nixpkgs" && !merged.inputs.contains_key(k) {
             issues.push(format!("stale:{k}"));
