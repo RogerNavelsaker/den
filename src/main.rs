@@ -777,9 +777,17 @@ fn main() -> ExitCode {
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            let has_just = base_dir.join("justfile").exists() || base_dir.join("Justfile").exists();
+            let den_just = den_dir(root.as_deref()).join("justfile");
+            let root_just = if base_dir.join("justfile").exists() {
+                Some(base_dir.join("justfile"))
+            } else if base_dir.join("Justfile").exists() {
+                Some(base_dir.join("Justfile"))
+            } else {
+                None
+            };
+            let just_file = if den_just.exists() { Some(den_just) } else { root_just };
             let script_cmd = merged.scripts.get(name);
-            if script_cmd.is_none() && !has_just {
+            if script_cmd.is_none() && just_file.is_none() {
                 eprintln!("{} script '{name}' not found in [scripts]", yellow("error:"));
                 return ExitCode::from(1);
             }
@@ -798,7 +806,7 @@ fn main() -> ExitCode {
                 c
             } else {
                 let mut c = Command::new("just");
-                c.arg(name).args(args);
+                c.arg("-f").arg(just_file.unwrap()).arg(name).args(args);
                 c
             };
             cmd.current_dir(base_dir).envs(&env_map);
@@ -823,7 +831,9 @@ fn main() -> ExitCode {
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            let has_compose = base_dir.join("process-compose.yaml").exists()
+            let den_pc = den_dir(root.as_deref()).join("process-compose.yaml");
+            let has_compose = den_pc.exists()
+                || base_dir.join("process-compose.yaml").exists()
                 || base_dir.join("process-compose.yml").exists();
             if merged.services.is_empty() && !has_compose {
                 println!("No [services] or process-compose.yaml defined.");
@@ -840,7 +850,12 @@ fn main() -> ExitCode {
             let env_map = build_env(&merged, &host, store_path.as_deref());
             let mut pc = Command::new("process-compose");
             if has_compose {
-                pc.args(["up", "-D"]).current_dir(base_dir);
+                let pc_arg = if den_pc.exists() { Some(den_pc) } else { None };
+                if let Some(f) = pc_arg {
+                    pc.args(["up", "-D", "-f"]).arg(f).current_dir(base_dir);
+                } else {
+                    pc.args(["up", "-D"]).current_dir(base_dir);
+                }
             } else {
                 let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
                 let mut yaml = String::from("version: \"0.5\"\nprocesses:\n");
@@ -867,9 +882,13 @@ fn main() -> ExitCode {
         }
         Commands::Ps { json } => {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
+            let den_pc = den_dir(root.as_deref()).join("process-compose.yaml");
+            if den_pc.exists() || base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
                 let mut pc = Command::new("process-compose");
                 pc.args(["process", "list"]).current_dir(base_dir);
+                if den_pc.exists() {
+                    pc.arg("-f").arg(&den_pc);
+                }
                 if json {
                     pc.args(["--output", "json"]);
                 }
@@ -906,8 +925,14 @@ fn main() -> ExitCode {
         }
         Commands::Down => {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            if base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
-                return match Command::new("process-compose").arg("down").current_dir(base_dir).status() {
+            let den_pc = den_dir(root.as_deref()).join("process-compose.yaml");
+            if den_pc.exists() || base_dir.join("process-compose.yaml").exists() || base_dir.join("process-compose.yml").exists() {
+                let mut pc = Command::new("process-compose");
+                pc.arg("down").current_dir(base_dir);
+                if den_pc.exists() {
+                    pc.arg("-f").arg(&den_pc);
+                }
+                return match pc.status() {
                     Ok(s) => exit_code_from_status(s),
                     Err(e) => {
                         eprintln!("error: {e}");
