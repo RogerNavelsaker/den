@@ -114,6 +114,8 @@ enum Commands {
     Add {
         package: String,
         #[arg(long)]
+        search: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Remove a package from .den/den.toml.
@@ -533,14 +535,37 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Add { package, json } => {
+        Commands::Add { package, search, json } => {
+            if search {
+                let mut mvs_cmd = Command::new("mvs");
+                mvs_cmd.args(["search", &package]);
+                if json {
+                    mvs_cmd.arg("--json");
+                }
+                if let Ok(s) = mvs_cmd.status() {
+                    if s.success() {
+                        return ExitCode::SUCCESS;
+                    }
+                }
+                let mut nix_cmd = Command::new("nix");
+                nix_cmd.args(["search", "nixpkgs", &package]);
+                if json {
+                    nix_cmd.arg("--json");
+                }
+                return match nix_cmd.status() {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(e) => emit_err(json, &e.to_string(), 1),
+                };
+            }
             if !package.contains('.') && !package.contains(':') {
-                eprintln!("error: package '{package}' must use '<input>.<pkg>' (e.g. 'nx.{package}')");
-                return ExitCode::from(1);
+                return emit_err(
+                    json,
+                    &format!("package '{package}' must use '<input>.<pkg>' (e.g. 'nx.{package}')"),
+                    1,
+                );
             }
             let Some(p) = target_path else {
-                eprintln!("error: no target den.toml");
-                return ExitCode::from(1);
+                return emit_err(json, "no target den.toml", 1);
             };
             match add_package_preserving_comments(&p, &package) {
                 Ok(added) => {
