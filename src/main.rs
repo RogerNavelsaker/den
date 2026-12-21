@@ -16,9 +16,10 @@ use clap_complete_nushell::Nushell;
 use serde_json::json;
 
 use crate::manifest::{
-    add_package_preserving_comments, allow_current_dir, allow_file_path, build_env, den_dir,
-    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict,
-    remove_package_preserving_comments, resolve_repo_root, target_manifest_path, DenManifest,
+    add_package_preserving_comments, allow_current_dir, allow_file_path, build_env,
+    default_config_path, default_manifest_path, den_dir, ensure_repo_allowed, is_manifest_allowed,
+    merged_manifest_strict, remove_package_preserving_comments, resolve_repo_root,
+    target_manifest_path,
 };
 use crate::nix::{build_profile, lock_inputs, read_cached_profile, try_acquire_build_lock};
 use crate::services::{list_services, start_services, stop_services};
@@ -162,6 +163,11 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+    },
+    /// Get or set the default/base den manifest (~/.config/den/config.toml).
+    Default {
+        /// Path to a den.toml or directory containing .den/den.toml.
+        path: Option<PathBuf>,
     },
 }
 
@@ -339,11 +345,13 @@ fn main() -> ExitCode {
             };
             let cached = read_cached_profile(&merged, root.as_deref());
             if json {
-                let srcs: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+                let srcs: Vec<String> = sources.iter().map(|(p, _)| p.display().to_string()).collect();
+                let layers: Vec<String> = sources.iter().map(|(_, n)| n.clone()).collect();
                 println!(
                     "{}",
                     json!({
                         "schema_version": 1,
+                        "layers": layers,
                         "sources": srcs,
                         "packages": merged.packages,
                         "env_count": merged.env.len(),
@@ -353,8 +361,8 @@ fn main() -> ExitCode {
             } else if !cli.quiet {
                 println!("{}", bold("den status"));
                 println!("  Sources ({}):", sources.len());
-                for s in &sources {
-                    println!("    • {}", s.display());
+                for (s, name) in &sources {
+                    println!("    • {} ({})", bold(name), s.display());
                 }
                 println!("  Cache: {}", cached.as_deref().unwrap_or("miss"));
                 println!("  Packages ({}):", merged.packages.len());
@@ -393,7 +401,7 @@ fn main() -> ExitCode {
                 }
             }
             let t0 = std::time::Instant::now();
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -435,7 +443,12 @@ fn main() -> ExitCode {
             };
             if !cli.quiet && !is_agent_or_ci() {
                 let dur = format_duration(t0.elapsed());
-                eprintln!("✓ den: activated in {dur}");
+                let layer_names: Vec<&str> = sources.iter().map(|(_, n)| n.as_str()).collect();
+                if layer_names.is_empty() {
+                    eprintln!("✓ den: activated in {dur}");
+                } else {
+                    eprintln!("✓ den: activated [{}] in {dur}", layer_names.join(" → "));
+                }
             }
             let env_map = build_env(&merged, &host, store_path.as_deref());
             if json {
@@ -782,13 +795,46 @@ fn main() -> ExitCode {
             }
             if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
+        Commands::Default { path } => {
+            if let Some(p) = path {
+                let Some(cfg) = default_config_path() else {
+                    eprintln!("error: HOME not set");
+                    return ExitCode::from(1);
+                };
+                if let Some(parent) = cfg.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                let abs = fs::canonicalize(&p).unwrap_or(p);
+                let body = format!("default = {:?}\n", abs.display().to_string());
+                if let Err(e) = fs::write(&cfg, body) {
+                    eprintln!("error writing {}: {e}", cfg.display());
+                    return ExitCode::from(1);
+                }
+                println!("{} default base den -> {}", green("set"), abs.display());
+                ExitCode::SUCCESS
+            } else {
+                match default_manifest_path() {
+                    Some(p) => {
+                        println!("{}", p.display());
+                        ExitCode::SUCCESS
+                    }
+                    None => {
+                        eprintln!("error: HOME not set");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::merge_into;
+    use crate::manifest::{merge_into, DenManifest};
     use crate::nix::{extract_locked_url, is_valid_nix_ident, nix_str_escape, split_pkg_ref};
     use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};
     use std::time::Duration;

@@ -12,6 +12,8 @@ use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};
 #[serde(deny_unknown_fields)]
 pub struct DenManifest {
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
@@ -35,7 +37,25 @@ pub struct DenManifest {
     pub on_leave: Option<String>,
 }
 
+pub fn default_config_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/config.toml"))
+}
+
 pub fn default_manifest_path() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("DEN_DEFAULT_MANIFEST") {
+        let pb = PathBuf::from(p);
+        return Some(if pb.is_dir() { pb.join(".den/den.toml") } else { pb });
+    }
+    if let Some(cfg_path) = default_config_path() {
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                if let Some(def) = val.get("default").and_then(|v| v.as_str()) {
+                    let pb = PathBuf::from(def);
+                    return Some(if pb.is_dir() { pb.join(".den/den.toml") } else { pb });
+                }
+            }
+        }
+    }
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/den.toml"))
 }
 
@@ -116,16 +136,36 @@ pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     }
 }
 
+pub fn source_label(path: &Path, name: Option<&str>, is_base: bool) -> String {
+    if let Some(n) = name {
+        if !n.is_empty() {
+            return n.to_string();
+        }
+    }
+    if is_base {
+        return "base".to_string();
+    }
+    path.parent()
+        .and_then(|p| if p.file_name().and_then(|f| f.to_str()) == Some(".den") { p.parent() } else { Some(p) })
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("den")
+        .to_string()
+}
+
 fn load_with_includes(
     path: &Path,
     merged: &mut DenManifest,
     visited: &mut BTreeSet<PathBuf>,
+    layers: &mut Vec<(PathBuf, String)>,
+    is_base: bool,
 ) -> Result<(), String> {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canon) {
         return Ok(());
     }
     let m = load_manifest_strict(path)?;
+    let label = source_label(path, m.name.as_deref(), is_base);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     for inc in &m.include {
         let raw_inc = base_dir.join(inc);
@@ -135,11 +175,12 @@ fn load_with_includes(
             raw_inc
         };
         if inc_path.exists() {
-            load_with_includes(&inc_path, merged, visited)?;
+            load_with_includes(&inc_path, merged, visited, layers, false)?;
         } else {
             return Err(format!("{}: included file '{}' not found", path.display(), inc_path.display()));
         }
     }
+    layers.push((path.to_path_buf(), label));
     merge_into(merged, m);
     Ok(())
 }
@@ -147,23 +188,21 @@ fn load_with_includes(
 pub fn merged_manifest_strict(
     use_default: bool,
     repo: Option<&Path>,
-) -> Result<(Vec<PathBuf>, DenManifest), String> {
+) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
     let mut sources = Vec::new();
     let mut merged = DenManifest::default();
     let mut visited = BTreeSet::new();
 
     if let Some(def) = default_manifest_path() {
         if def.exists() {
-            load_with_includes(&def, &mut merged, &mut visited)?;
-            sources.push(def);
+            load_with_includes(&def, &mut merged, &mut visited, &mut sources, true)?;
         }
     }
 
     if let Some(root) = resolve_repo_root(use_default, repo) {
         let repo_manifest = root.join(".den/den.toml");
         if repo_manifest.exists() {
-            load_with_includes(&repo_manifest, &mut merged, &mut visited)?;
-            sources.push(repo_manifest);
+            load_with_includes(&repo_manifest, &mut merged, &mut visited, &mut sources, false)?;
         }
     }
 
