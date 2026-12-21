@@ -268,6 +268,7 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
             merged.packages.extend(m.packages);
             merged.env.extend(m.env);
             merged.scripts.extend(m.scripts);
+            merged.services.extend(m.services);
             merged.substituters.extend(m.substituters);
             merged.trusted_public_keys.extend(m.trusted_public_keys);
             if m.allow_unfree {
@@ -300,6 +301,7 @@ fn merged_manifest() -> (Vec<PathBuf>, DenManifest) {
         merged.packages.extend(m.packages);
         merged.env.extend(m.env);
         merged.scripts.extend(m.scripts);
+        merged.services.extend(m.services);
         merged.substituters.extend(m.substituters);
         merged.trusted_public_keys.extend(m.trusted_public_keys);
         if m.allow_unfree {
@@ -320,6 +322,11 @@ fn manifest_hash(merged: &DenManifest) -> u64 {
     let mut h = DefaultHasher::new();
     merged.packages.hash(&mut h);
     merged.inputs.hash(&mut h);
+    merged.allow_unfree.hash(&mut h);
+    merged.substituters.hash(&mut h);
+    if let Ok(lock_raw) = fs::read_to_string(".den/den.lock") {
+        lock_raw.hash(&mut h);
+    }
     if let Ok(nix_raw) = fs::read_to_string(".den/den.nix") {
         nix_raw.hash(&mut h);
     }
@@ -648,7 +655,10 @@ fn main() -> ExitCode {
                 map.insert("DEN_HOST".to_string(), host);
                 if let Some(sp) = store_path {
                     let cur_path = env::var("PATH").unwrap_or_default();
-                    map.insert("PATH".to_string(), format!("{sp}/bin:{cur_path}"));
+                    let bin_dir = format!("{sp}/bin");
+                    if !cur_path.split(':').any(|p| p == bin_dir) {
+                        map.insert("PATH".to_string(), format!("{bin_dir}:{cur_path}"));
+                    }
                 }
                 let pairs: Vec<String> = map
                     .iter()
@@ -795,8 +805,14 @@ fn main() -> ExitCode {
                 eprintln!("{} script '{name}' not found in [scripts]", yellow("error:"));
                 return ExitCode::from(1);
             };
+            let store_path = build_profile(&merged);
             let mut cmd = Command::new("bash");
             cmd.arg("-c").arg(cmd_str).arg("--").args(&args);
+            cmd.env("DEN_HOST", worktree_den_host());
+            if let Some(sp) = store_path {
+                let cur = env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", format!("{sp}/bin:{cur}"));
+            }
             for (k, v) in &merged.env {
                 cmd.env(k, v);
             }
@@ -815,6 +831,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let host = worktree_den_host();
+            let store_path = build_profile(&merged);
             let _ = fs::create_dir_all(".den/logs");
             let mut pids = Vec::new();
             for (name, cmd_str) in &merged.services {
@@ -830,6 +847,10 @@ fn main() -> ExitCode {
                     .env("DEN_HOST", &host)
                     .stdout(log_file)
                     .stderr(err_file);
+                if let Some(ref sp) = store_path {
+                    let cur = env::var("PATH").unwrap_or_default();
+                    cmd.env("PATH", format!("{sp}/bin:{cur}"));
+                }
                 for (k, v) in &merged.env {
                     cmd.env(k, v);
                 }
@@ -900,5 +921,24 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(Duration::from_millis(24)), "24.0ms");
+        assert_eq!(format_duration(Duration::from_millis(2024)), "2s 24ms");
+        assert_eq!(format_duration(Duration::from_secs(65)), "1m 5s");
+    }
+
+    #[test]
+    fn test_worktree_den_host_format() {
+        let h = worktree_den_host();
+        assert!(h.starts_with("127.0."));
     }
 }
