@@ -687,6 +687,9 @@ fn main() -> ExitCode {
             }
         }
         Commands::Lock { check, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                return emit_err(json, &e, 3);
+            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
@@ -1026,7 +1029,7 @@ mod tests {
     fn test_stable_hash_hex() {
         assert_eq!(stable_hash_hex(b"den"), stable_hash_hex(b"den"));
         assert_ne!(stable_hash_hex(b"den"), stable_hash_hex(b"den2"));
-        assert_eq!(stable_hash_hex(b"den").len(), 16);
+        assert_eq!(stable_hash_hex(b"den").len(), 64);
     }
 
     #[test]

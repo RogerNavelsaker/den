@@ -6,13 +6,17 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use sha2::{Digest, Sha256};
+
 pub fn stable_hash_hex(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let res = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in res {
+        out.push_str(&format!("{b:02x}"));
     }
-    format!("{h:016x}")
+    out
 }
 
 pub fn shell_quote(s: &str) -> String {

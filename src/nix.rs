@@ -100,10 +100,14 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         return Ok(Some(cpath));
     }
 
-    let locked: BTreeMap<String, String> = fs::read_to_string(base_dir.join("den.lock"))
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
+    let lock_path = base_dir.join("den.lock");
+    let locked: BTreeMap<String, String> = if lock_path.exists() {
+        let raw = fs::read_to_string(&lock_path)
+            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?
+    } else {
+        BTreeMap::new()
+    };
 
     let mut input_lets = Vec::new();
     for (alias, url) in &merged.inputs {

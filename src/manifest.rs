@@ -333,6 +333,12 @@ fn append_allow_bytes(
             buf.extend_from_slice(b"\n--nix--\n");
             buf.extend_from_slice(&b);
         }
+        let den_lock = base_dir.join("den.lock");
+        if den_lock.exists() {
+            let b = fs::read(&den_lock).map_err(|e| format!("{}: {e}", den_lock.display()))?;
+            buf.extend_from_slice(b"\n--lock--\n");
+            buf.extend_from_slice(&b);
+        }
     }
     Ok(())
 }
