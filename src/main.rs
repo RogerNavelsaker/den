@@ -190,7 +190,7 @@ fn main() -> ExitCode {
                     eprintln!("error creating {}: {e}", base_dir.display());
                     return ExitCode::from(1);
                 }
-                let template = "[inputs]\nnx = \"github:fzakaria/nixpkgs-multiverse\"\n\npackages = []\n";
+                let template = "packages = []\n\n[inputs]\nnx = \"github:fzakaria/nixpkgs-multiverse\"\n";
                 if let Err(e) = fs::write(&manifest, template) {
                     eprintln!("error writing {}: {e}", manifest.display());
                     return ExitCode::from(1);
@@ -272,6 +272,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Reload => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let cache_file = den_dir(root.as_deref()).join(".cache");
             if cache_file.exists() {
                 if let Err(e) = fs::remove_file(&cache_file) {
@@ -435,7 +439,7 @@ fn main() -> ExitCode {
             let store_path = if async_build && !merged.packages.is_empty() {
                 let cached = read_cached_profile(&merged, root.as_deref());
                 if cached.is_none() {
-                    if let Some(lock_path) = try_acquire_build_lock(root.as_deref()) {
+                    if let Some(_lock_path) = try_acquire_build_lock(root.as_deref()) {
                         if !cli.quiet && !is_agent_or_ci() {
                             eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
                         }
@@ -446,7 +450,6 @@ fn main() -> ExitCode {
                                 .stderr(std::process::Stdio::null())
                                 .spawn();
                         }
-                        let _ = fs::remove_file(lock_path);
                     }
                 }
                 cached
@@ -455,10 +458,12 @@ fn main() -> ExitCode {
                 let sp = match build_profile(&merged, root.as_deref()) {
                     Ok(sp) => sp,
                     Err(e) => {
+                        let _ = fs::remove_file(den_dir(root.as_deref()).join("build.lock"));
                         eprintln!("den: {e}");
                         return ExitCode::from(2);
                     }
                 };
+                let _ = fs::remove_file(den_dir(root.as_deref()).join("build.lock"));
                 if !cli.quiet && !is_agent_or_ci() && sp.is_some() {
                     eprintln!("✓ den: profile ready in {}", format_duration(tb.elapsed()));
                 }

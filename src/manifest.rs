@@ -272,23 +272,43 @@ pub fn build_env(
     out
 }
 
-pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
-    let mut buf = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+fn append_allow_bytes(
+    manifest: &Path,
+    buf: &mut Vec<u8>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let bytes = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    buf.extend_from_slice(&bytes);
     if let Ok(m) = load_manifest_strict(manifest) {
         let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
         for inc in &m.include {
-            let inc_path = base_dir.join(inc);
-            if let Ok(b) = fs::read(&inc_path) {
-                buf.extend_from_slice(b"\n--inc--\n");
-                buf.extend_from_slice(&b);
-            }
+            let raw_inc = base_dir.join(inc);
+            let inc_path = if raw_inc.is_dir() {
+                raw_inc.join(".den/den.toml")
+            } else {
+                raw_inc
+            };
+            buf.extend_from_slice(b"\n--inc--\n");
+            append_allow_bytes(&inc_path, buf, visited)?;
         }
         let den_nix = base_dir.join("den.nix");
-        if let Ok(b) = fs::read(&den_nix) {
+        if den_nix.exists() {
+            let b = fs::read(&den_nix).map_err(|e| format!("{}: {e}", den_nix.display()))?;
             buf.extend_from_slice(b"\n--nix--\n");
             buf.extend_from_slice(&b);
         }
     }
+    Ok(())
+}
+
+pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut visited = BTreeSet::new();
+    append_allow_bytes(manifest, &mut buf, &mut visited)?;
     let hash = stable_hash_hex(&buf);
     Ok(format!("{}\t{hash}", manifest.display()))
 }
