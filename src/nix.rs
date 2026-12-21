@@ -128,6 +128,14 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         if !is_valid_nix_ident(alias) {
             return Err(format!("invalid input alias '{alias}' in '{p}'"));
         }
+        if !name.split('.').all(is_valid_nix_ident) {
+            return Err(format!("invalid package attribute '{name}' in '{p}'"));
+        }
+        if let Some(out) = output {
+            if !is_valid_nix_ident(out) {
+                return Err(format!("invalid output '{out}' in '{p}'"));
+            }
+        }
         let is_mv = alias == "mv"
             || merged
                 .inputs
@@ -143,6 +151,9 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
                             "package '{p}': daysBehind requires an explicit anchor date (daysBehind:<days>:<YYYY-MM-DD>)"
                         ));
                     };
+                    if d.is_empty() || !d.chars().all(|c| c.is_ascii_digit()) {
+                        return Err(format!("package '{p}': daysBehind days '{d}' must be a non-negative integer"));
+                    }
                     let escaped_anchor = nix_str_escape(anchor);
                     format!("({alias}.daysBehind {escaped_anchor} {d}).{name}")
                 }
@@ -330,6 +341,9 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         if k != "nixpkgs" && !merged.inputs.contains_key(k) {
             issues.push(format!("stale:{k}"));
         }
+    }
+    if !locked.contains_key("nixpkgs") {
+        issues.push("missing:nixpkgs".to_string());
     }
     Ok(issues)
 }

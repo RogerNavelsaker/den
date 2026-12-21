@@ -427,32 +427,15 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Activate {
-            if_allowed,
+            if_allowed: _,
             nu,
             fish,
             json,
             async_build,
         } => {
-            if if_allowed {
-                let Some(manifest) = root.as_ref().map(|r| r.join(".den/den.toml")) else {
-                    return ExitCode::SUCCESS;
-                };
-                if manifest.exists() {
-                    match is_manifest_allowed(&manifest) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            eprintln!(
-                                "den: {} is not allowed or changed; run 'den allow' to trust",
-                                manifest.display()
-                            );
-                            return ExitCode::from(3);
-                        }
-                        Err(e) => {
-                            eprintln!("den: {e}");
-                            return ExitCode::from(3);
-                        }
-                    }
-                }
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
             }
             let t0 = std::time::Instant::now();
             let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
