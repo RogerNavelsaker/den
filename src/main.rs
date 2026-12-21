@@ -24,8 +24,7 @@ use crate::manifest::{
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
 use crate::services::{list_services, start_services, stop_services};
 use crate::shell::{
-    exit_code_from_status, format_duration, hook_script, is_agent_or_ci, shell_quote,
-    worktree_den_host,
+    exit_code_from_status, format_duration, is_agent_or_ci, shell_quote, worktree_den_host,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -387,7 +386,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Hook { shell } => {
-            println!("{}", hook_script(shell.as_str()));
+            println!("eval \"$({} hook {})\"", "direnv", shell.as_str());
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
@@ -467,7 +466,7 @@ fn main() -> ExitCode {
             let store_path = if async_build && !merged.packages.is_empty() {
                 let cached = read_cached_profile(&merged, root.as_deref());
                 if cached.is_none() {
-                    if let Some(_lock_path) = try_acquire_build_lock(root.as_deref()) {
+                    if let Some(lock_path) = try_acquire_build_lock(root.as_deref()) {
                         if !cli.quiet && !is_agent_or_ci() {
                             eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
                         }
@@ -479,11 +478,14 @@ fn main() -> ExitCode {
                             if let Some(ref r) = cli.repo {
                                 bg.arg("--repo").arg(r);
                             }
-                            let _ = bg
+                            if let Ok(child) = bg
                                 .args(["activate", "--quiet"])
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
-                                .spawn();
+                                .spawn()
+                            {
+                                let _ = fs::write(&lock_path, child.id().to_string());
+                            }
                         }
                     }
                 }

@@ -320,11 +320,16 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
     let raw = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let locked: BTreeMap<String, String> =
         toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    let missing: Vec<String> = merged
+    let mut issues: Vec<String> = merged
         .inputs
         .keys()
         .filter(|k| !locked.contains_key(*k))
-        .cloned()
+        .map(|k| format!("missing:{k}"))
         .collect();
-    Ok(missing)
+    for k in locked.keys() {
+        if k != "nixpkgs" && !merged.inputs.contains_key(k) {
+            issues.push(format!("stale:{k}"));
+        }
+    }
+    Ok(issues)
 }

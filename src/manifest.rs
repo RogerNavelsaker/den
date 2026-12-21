@@ -130,10 +130,7 @@ pub fn target_manifest_path(use_default: bool, repo: Option<&Path>) -> Option<Pa
     if use_default {
         return default_manifest_path();
     }
-    if let Some(r) = repo {
-        return Some(r.join(".den/den.toml"));
-    }
-    repo_manifest_path()
+    resolve_repo_root(false, repo).map(|r| r.join(".den/den.toml"))
 }
 
 pub fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
