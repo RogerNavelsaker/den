@@ -77,6 +77,9 @@ enum Commands {
         /// Output JSON for Nushell `load-env`.
         #[arg(long)]
         nu: bool,
+        /// Output Fish `set -gx` commands.
+        #[arg(long)]
+        fish: bool,
         /// Build in the background on cache miss so cd never blocks.
         #[arg(long = "async")]
         async_build: bool,
@@ -139,6 +142,7 @@ enum Commands {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DenManifest {
     #[serde(default)]
     include: Vec<String>,
@@ -529,12 +533,20 @@ fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option<Str
     }
 }
 
+fn is_pid_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let is_tty = std::io::stdout().is_terminal();
-    let bold = |s: &str| if is_tty { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
-    let green = |s: &str| if is_tty { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
-    let yellow = |s: &str| if is_tty { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
+    let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+    let bold = |s: &str| if use_color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
+    let green = |s: &str| if use_color { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
+    let yellow = |s: &str| if use_color { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
 
     let target_path = target_manifest_path(&cli);
     match cli.command {
@@ -648,7 +660,7 @@ fn main() -> ExitCode {
                     "_den_hook() {{ [ -f .den/den.toml ] && eval \"$(den activate --if-allowed --async 2>/dev/null)\"; }}\nprecmd_functions+=(_den_hook)"
                 ),
                 "fish" => println!(
-                    "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed --async 2>/dev/null | source; end"
+                    "function _den_hook --on-variable PWD; test -f .den/den.toml; and den activate --if-allowed --async --fish 2>/dev/null | source; end"
                 ),
                 "nu" => println!(
                     "$env.config.hooks.env_change.PWD = ($env.config.hooks.env_change.PWD | default [] | append {{|_, _| if (\".den/den.toml\" | path exists) {{ let out = (^den activate --if-allowed --async --nu | str trim); if ($out | is-not-empty) {{ $out | from json | load-env }} }} }})"
@@ -691,7 +703,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Activate { if_allowed, nu, async_build } => {
+        Commands::Activate { if_allowed, nu, fish, async_build } => {
             if if_allowed {
                 let Some(manifest) = repo_manifest_path() else {
                     return ExitCode::SUCCESS;
@@ -769,6 +781,17 @@ fn main() -> ExitCode {
                     .map(|(k, v)| format!("{:?}: {:?}", k, v))
                     .collect();
                 println!("{{{}}}", pairs.join(", "));
+            } else if fish {
+                println!("set -gx DEN_HOST {};", shell_quote(&host));
+                for (k, v) in &merged.env {
+                    println!("set -gx {k} {};", shell_quote(v));
+                }
+                if let Some(sp) = store_path {
+                    println!("set -gx PATH {};", shell_quote(&format!("{sp}/bin:{}", env::var("PATH").unwrap_or_default())));
+                }
+                if let Some(ref hook) = merged.on_enter {
+                    println!("{hook}");
+                }
             } else {
                 println!("export DEN_HOST={}", shell_quote(&host));
                 for (k, v) in &merged.env {
@@ -1043,7 +1066,7 @@ fn main() -> ExitCode {
                     .lines()
                     .filter_map(|l| l.split_once('\t'))
                     .map(|(n, p)| {
-                        let alive = Path::new(&format!("/proc/{p}")).exists();
+                        let alive = is_pid_alive(p);
                         format!("{{\"name\":{n:?},\"pid\":{p},\"running\":{alive}}}")
                     })
                     .collect();
@@ -1055,7 +1078,7 @@ fn main() -> ExitCode {
                 } else {
                     for line in raw.lines() {
                         if let Some((name, pid)) = line.split_once('\t') {
-                            let alive = Path::new(&format!("/proc/{pid}")).exists();
+                            let alive = is_pid_alive(pid);
                             println!("  {name:16} pid={pid:8} {}", if alive { green("running") } else { yellow("stopped") });
                         }
                     }
