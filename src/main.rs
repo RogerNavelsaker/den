@@ -235,9 +235,19 @@ fn default_manifest_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/den/den.toml"))
 }
 
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn repo_manifest_path() -> Option<PathBuf> {
-    let p = env::current_dir().ok()?.join(".den/den.toml");
-    p.exists().then_some(p)
+    let cwd = env::current_dir().ok()?;
+    for dir in cwd.ancestors() {
+        let p = dir.join(".den/den.toml");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn target_manifest_path(cli: &Cli) -> Option<PathBuf> {
@@ -671,12 +681,12 @@ fn main() -> ExitCode {
                     .collect();
                 println!("{{{}}}", pairs.join(", "));
             } else {
-                println!("export DEN_HOST={:?}", host);
+                println!("export DEN_HOST={}", shell_quote(&host));
                 for (k, v) in &merged.env {
-                    println!("export {k}={:?}", v);
+                    println!("export {k}={}", shell_quote(v));
                 }
                 if let Some(sp) = store_path {
-                    println!("export PATH=\"{sp}/bin:$PATH\"");
+                    println!("export PATH={}", shell_quote(&format!("{sp}/bin:{}", env::var("PATH").unwrap_or_default())));
                 }
                 if let Some(ref hook) = merged.on_enter {
                     println!("{hook}");
@@ -703,7 +713,10 @@ fn main() -> ExitCode {
             if !m.packages.contains(&package) {
                 m.packages.push(package.clone());
                 if let Ok(serialized) = toml::to_string_pretty(&m) {
-                    let _ = fs::write(&p, serialized);
+                    if let Err(e) = fs::write(&p, serialized) {
+                        eprintln!("error writing {}: {e}", p.display());
+                        return ExitCode::from(1);
+                    }
                     println!("{} {package} to {}", green("added"), p.display());
                 }
             } else {
@@ -727,7 +740,10 @@ fn main() -> ExitCode {
             m.packages.retain(|x| x != &package);
             if m.packages.len() < before {
                 if let Ok(serialized) = toml::to_string_pretty(&m) {
-                    let _ = fs::write(&p, serialized);
+                    if let Err(e) = fs::write(&p, serialized) {
+                        eprintln!("error writing {}: {e}", p.display());
+                        return ExitCode::from(1);
+                    }
                     println!("✓ {} {package} from {}", green("removed"), p.display());
                 }
             } else {
