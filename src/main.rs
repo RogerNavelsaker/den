@@ -21,7 +21,7 @@ use crate::manifest::{
     merged_manifest_strict, remove_package_preserving_comments, resolve_repo_root,
     target_manifest_path,
 };
-use crate::nix::{build_profile, lock_inputs, read_cached_profile, try_acquire_build_lock};
+use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
 use crate::services::{list_services, start_services, stop_services};
 use crate::shell::{
     exit_code_from_status, format_duration, hook_script, is_agent_or_ci, shell_quote,
@@ -53,8 +53,8 @@ struct Cli {
     /// Target the global default den (~/.config/den/den.toml) instead of the repo den.
     #[arg(short = 'D', long = "default", global = true)]
     use_default: bool,
-    /// Target a specific repo path instead of current directory.
-    #[arg(short = 'r', long = "repo", global = true)]
+    /// Target a specific repo path or named den environment.
+    #[arg(short = 'r', short_alias = 'e', long = "repo", alias = "env", global = true)]
     repo: Option<PathBuf>,
     /// Suppress interactive status messages.
     #[arg(short = 'q', long = "quiet", global = true)]
@@ -140,6 +140,8 @@ enum Commands {
     /// Pin flake inputs to .den/den.lock.
     Lock {
         #[arg(long)]
+        check: bool,
+        #[arg(long)]
         json: bool,
     },
     /// View logs for a background service.
@@ -173,6 +175,15 @@ enum Commands {
         /// Path to a den.toml or directory containing .den/den.toml.
         path: Option<PathBuf>,
     },
+}
+
+fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
+    if use_json {
+        println!("{}", json!({ "schema_version": 1, "error": msg }));
+    } else {
+        eprintln!("den: {msg}");
+    }
+    ExitCode::from(code)
 }
 
 fn main() -> ExitCode {
@@ -665,14 +676,32 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Lock { json } => {
+        Commands::Lock { check, json } => {
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
                 Ok(v) => v,
-                Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
-                }
+                Err(e) => return emit_err(json, &e, 1),
             };
+            if check {
+                return match check_lock(&merged, root.as_deref()) {
+                    Ok(missing) if missing.is_empty() => {
+                        if json {
+                            println!("{}", json!({ "schema_version": 1, "ok": true, "missing": [] }));
+                        } else {
+                            println!("{} den.lock is up to date", green("ok"));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Ok(missing) => {
+                        if json {
+                            println!("{}", json!({ "schema_version": 1, "ok": false, "missing": missing }));
+                        } else {
+                            eprintln!("den: den.lock is missing inputs: {}", missing.join(", "));
+                        }
+                        ExitCode::from(1)
+                    }
+                    Err(e) => emit_err(json, &e, 1),
+                };
+            }
             match lock_inputs(&merged, root.as_deref()) {
                 Ok((lock_path, count)) => {
                     if json {
@@ -685,10 +714,7 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("den: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => emit_err(json, &e, 1),
             }
         }
         Commands::Logs { service, follow } => {

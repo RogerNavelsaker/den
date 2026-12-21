@@ -74,11 +74,46 @@ pub fn repo_manifest_path() -> Option<PathBuf> {
     None
 }
 
+pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
+    let allow_file = allow_file_path()?;
+    let content = fs::read_to_string(allow_file).ok()?;
+    for line in content.lines() {
+        let path_str = line.split('\t').next().unwrap_or(line).trim();
+        if path_str.is_empty() {
+            continue;
+        }
+        let manifest_path = PathBuf::from(path_str);
+        if !manifest_path.exists() {
+            continue;
+        }
+        let root = manifest_path
+            .parent()
+            .and_then(|d| if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent() } else { Some(d) })?;
+        let dir_match = root.file_name().and_then(|n| n.to_str()) == Some(target);
+        let name_match = load_manifest_strict(&manifest_path)
+            .ok()
+            .and_then(|m| m.name)
+            .map(|n| n == target)
+            .unwrap_or(false);
+        if name_match || dir_match {
+            return Some(root.to_path_buf());
+        }
+    }
+    None
+}
+
 pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathBuf> {
     if use_default {
         return None;
     }
     if let Some(r) = repo {
+        let s = r.to_string_lossy();
+        if r.exists() || s.contains('/') || s.starts_with('.') {
+            return Some(r.to_path_buf());
+        }
+        if let Some(found) = resolve_named_env(&s) {
+            return Some(found);
+        }
         return Some(r.to_path_buf());
     }
     repo_manifest_path().and_then(|p| p.parent()?.parent().map(|d| d.to_path_buf()))

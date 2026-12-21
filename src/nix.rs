@@ -311,3 +311,20 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
     fs::rename(&tmp_path, &lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     Ok((lock_path, locked.len()))
 }
+
+pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<String>, String> {
+    let lock_path = den_dir(root).join("den.lock");
+    if !lock_path.exists() {
+        return Err(format!("{} not found; run 'den lock'", lock_path.display()));
+    }
+    let raw = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let locked: BTreeMap<String, String> =
+        toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let missing: Vec<String> = merged
+        .inputs
+        .keys()
+        .filter(|k| !locked.contains_key(*k))
+        .cloned()
+        .collect();
+    Ok(missing)
+}
