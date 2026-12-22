@@ -135,7 +135,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
             ));
         } else {
             input_lets.push(format!(
-                "  {alias} = (builtins.getFlake {escaped_url}).packages.${{builtins.currentSystem}};"
+                "  {alias} = (let f = builtins.getFlake {escaped_url}; in f.legacyPackages.${{builtins.currentSystem}} or f.packages.${{builtins.currentSystem}});"
             ));
         }
     }
@@ -187,11 +187,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
                 }
                 Some(r) => {
                     let escaped_r = nix_str_escape(r);
-                    if is_date_or_git_rev(r) {
-                        format!("({alias}.at {escaped_r}).{name}")
-                    } else {
-                        format!("({alias}.version {escaped_r}).{name}")
-                    }
+                    format!("({alias}.at {escaped_r}).{name}")
                 }
                 None => format!("{alias}.tip.{name}"),
             }
