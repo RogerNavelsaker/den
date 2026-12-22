@@ -55,6 +55,9 @@ struct Cli {
     /// Suppress interactive status messages.
     #[arg(short = 'q', long = "quiet", global = true)]
     quiet: bool,
+    /// Require .den/den.lock to exist and be up to date.
+    #[arg(long = "locked", global = true)]
+    locked: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -160,9 +163,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// View logs for a background service.
+    /// View logs for a background service (or --build for async build log).
     Logs {
-        service: String,
+        service: Option<String>,
+        #[arg(long)]
+        build: bool,
         #[arg(short = 'f', long)]
         follow: bool,
     },
@@ -248,6 +253,22 @@ fn main() -> ExitCode {
 
     let root = resolve_repo_root(cli.use_default, cli.repo.as_deref());
     let target_path = target_manifest_path(cli.use_default, cli.repo.as_deref());
+
+    if cli.locked {
+        if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            match check_lock(&merged, root.as_deref()) {
+                Ok(issues) if issues.is_empty() => {}
+                Ok(issues) => {
+                    eprintln!("den: --locked failed: {}", issues.join(", "));
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("den: --locked failed: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
 
     match cli.command {
         Commands::Init => {
@@ -607,6 +628,12 @@ fn main() -> ExitCode {
             let store_path = if async_build && has_profile_inputs {
                 let cached = read_cached_profile(&merged, root.as_deref());
                 if cached.is_none() {
+                    let build_log = den_dir(root.as_deref()).join("build.log");
+                    if let Ok(meta) = fs::metadata(&build_log) {
+                        if meta.len() > 0 && !cli.quiet && !is_agent_or_ci() {
+                            eprintln!("den: last background build failed, see 'den logs --build'");
+                        }
+                    }
                     if let Some(lock_path) = try_acquire_build_lock(root.as_deref()) {
                         if !cli.quiet && !is_agent_or_ci() {
                             eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
@@ -644,12 +671,18 @@ fn main() -> ExitCode {
                 let sp = match build_profile(&merged, root.as_deref()) {
                     Ok(sp) => sp,
                     Err(e) => {
-                        let _ = fs::remove_file(den_dir(root.as_deref()).join("build.lock"));
+                        let lock_path = den_dir(root.as_deref()).join("build.lock");
+                        if fs::read_to_string(&lock_path).ok().as_deref().map(str::trim) == Some(&std::process::id().to_string()) {
+                            let _ = fs::remove_file(lock_path);
+                        }
                         eprintln!("den: {e}");
                         return ExitCode::from(2);
                     }
                 };
-                let _ = fs::remove_file(den_dir(root.as_deref()).join("build.lock"));
+                let lock_path = den_dir(root.as_deref()).join("build.lock");
+                if fs::read_to_string(&lock_path).ok().as_deref().map(str::trim) == Some(&std::process::id().to_string()) {
+                    let _ = fs::remove_file(lock_path);
+                }
                 if !cli.quiet && !is_agent_or_ci() && sp.is_some() {
                     eprintln!("✓ den: profile ready in {}", format_duration(tb.elapsed()));
                 }
@@ -972,15 +1005,41 @@ fn main() -> ExitCode {
                 Err(e) => emit_err(json, &e, 1),
             }
         }
-        Commands::Logs { service, follow } => {
+        Commands::Logs { service, build, follow } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref()) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            if build {
+                let log_path = den_dir(root.as_deref()).join("build.log");
+                if follow {
+                    return match Command::new("tail").arg("-f").arg(&log_path).status() {
+                        Ok(s) => exit_code_from_status(s),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::from(1)
+                        }
+                    };
+                }
+                return match fs::read_to_string(&log_path) {
+                    Ok(s) => {
+                        print!("{s}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error reading {}: {e}", log_path.display());
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            let Some(svc) = service else {
+                eprintln!("den: specify a service name or --build");
+                return ExitCode::from(1);
+            };
             let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
-            pc.args(["process", "logs", &service, "-f"]).arg(&pc_file).current_dir(base_dir);
+            pc.args(["process", "logs", &svc, "-f"]).arg(&pc_file).current_dir(base_dir);
             if follow {
                 pc.arg("--follow");
             }
@@ -1124,6 +1183,14 @@ fn main() -> ExitCode {
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
+            let lock_ok = merged_manifest_strict(cli.use_default, cli.repo.as_deref())
+                .ok()
+                .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
+                .map(|issues| issues.is_empty())
+                .unwrap_or(false);
+            let build_log_errors = fs::metadata(den_dir(root.as_deref()).join("build.log"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
             if json {
                 println!(
                     "{}",
@@ -1136,7 +1203,9 @@ fn main() -> ExitCode {
                         "process_compose": pc_ok,
                         "just": just_ok,
                         "secretspec": secretspec_ok,
-                        "manifest": has_repo
+                        "manifest": has_repo,
+                        "lock_ok": lock_ok,
+                        "build_log_errors": build_log_errors
                     })
                 );
             } else if !cli.quiet {
@@ -1152,6 +1221,10 @@ fn main() -> ExitCode {
                     "  .den/den.toml  : {}",
                     if has_repo { green("present") } else { yellow("not initialized") }
                 );
+                println!("  den.lock       : {}", if lock_ok { green("ok") } else { yellow("missing/stale") });
+                if build_log_errors {
+                    println!("  build.log      : {}", yellow("has errors (see 'den logs --build')"));
+                }
             }
             if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
