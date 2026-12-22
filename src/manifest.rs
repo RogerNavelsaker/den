@@ -10,6 +10,28 @@ use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DenOptions {
+    #[serde(default)]
+    pub allow_unfree: bool,
+    #[serde(default)]
+    pub allow_broken: bool,
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenCache {
+    #[serde(default)]
+    pub substituters: Vec<String>,
+    #[serde(default)]
+    pub cachix: Vec<String>,
+    #[serde(default)]
+    pub trusted_public_keys: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DenManifest {
     #[serde(default)]
     pub name: Option<String>,
@@ -26,17 +48,9 @@ pub struct DenManifest {
     #[serde(default)]
     pub services: BTreeMap<String, String>,
     #[serde(default)]
-    pub substituters: Vec<String>,
+    pub options: DenOptions,
     #[serde(default)]
-    pub cachix: Vec<String>,
-    #[serde(default)]
-    pub trusted_public_keys: Vec<String>,
-    #[serde(default)]
-    pub allow_unfree: bool,
-    #[serde(default)]
-    pub allow_broken: bool,
-    #[serde(default)]
-    pub allow_insecure: bool,
+    pub cache: DenCache,
     #[serde(default)]
     pub on_enter: Option<String>,
     #[serde(default)]
@@ -167,17 +181,17 @@ pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     dst.env.extend(src.env);
     dst.scripts.extend(src.scripts);
     dst.services.extend(src.services);
-    dst.substituters.extend(src.substituters);
-    dst.cachix.extend(src.cachix);
-    dst.trusted_public_keys.extend(src.trusted_public_keys);
-    if src.allow_unfree {
-        dst.allow_unfree = true;
+    dst.cache.substituters.extend(src.cache.substituters);
+    dst.cache.cachix.extend(src.cache.cachix);
+    dst.cache.trusted_public_keys.extend(src.cache.trusted_public_keys);
+    if src.options.allow_unfree {
+        dst.options.allow_unfree = true;
     }
-    if src.allow_broken {
-        dst.allow_broken = true;
+    if src.options.allow_broken {
+        dst.options.allow_broken = true;
     }
-    if src.allow_insecure {
-        dst.allow_insecure = true;
+    if src.options.allow_insecure {
+        dst.options.allow_insecure = true;
     }
     if src.on_enter.is_some() {
         dst.on_enter = src.on_enter;
@@ -278,24 +292,24 @@ pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
         buf.push_str(p);
         buf.push('\n');
     }
-    for s in &merged.substituters {
+    for s in &merged.cache.substituters {
         buf.push_str("sub:");
         buf.push_str(s);
         buf.push('\n');
     }
-    for c in &merged.cachix {
+    for c in &merged.cache.cachix {
         buf.push_str("cachix:");
         buf.push_str(c);
         buf.push('\n');
     }
-    for k in &merged.trusted_public_keys {
+    for k in &merged.cache.trusted_public_keys {
         buf.push_str("key:");
         buf.push_str(k);
         buf.push('\n');
     }
-    buf.push_str(if merged.allow_unfree { "unfree:1\n" } else { "unfree:0\n" });
-    buf.push_str(if merged.allow_broken { "broken:1\n" } else { "broken:0\n" });
-    buf.push_str(if merged.allow_insecure { "insecure:1\n" } else { "insecure:0\n" });
+    buf.push_str(if merged.options.allow_unfree { "unfree:1\n" } else { "unfree:0\n" });
+    buf.push_str(if merged.options.allow_broken { "broken:1\n" } else { "broken:0\n" });
+    buf.push_str(if merged.options.allow_insecure { "insecure:1\n" } else { "insecure:0\n" });
     let base = den_dir(root);
     if let Ok(lock) = fs::read_to_string(base.join("den.lock")) {
         buf.push_str("lock:");
