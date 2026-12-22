@@ -379,7 +379,7 @@ fn append_allow_bytes(
             buf.extend_from_slice(b"\n--lock--\n");
             buf.extend_from_slice(&b);
         }
-        for rel in ["secretspec.toml"] {
+        for rel in ["justfile", "process-compose.yaml", "secretspec.toml"] {
             let p = base_dir.join(rel);
             if p.exists() {
                 let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
