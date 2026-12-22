@@ -302,7 +302,7 @@ pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf>
     if lock_path.exists() {
         if let Ok(pid) = fs::read_to_string(&lock_path) {
             let pid = pid.trim();
-            if !pid.is_empty() && !crate::services::is_pid_alive(pid) {
+            if !pid.is_empty() && !crate::shell::is_pid_alive(pid) {
                 let _ = fs::remove_file(&lock_path);
             }
         }
