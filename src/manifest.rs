@@ -471,6 +471,11 @@ pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<boo
         return Ok(false);
     }
     arr.push(package);
+    for item in arr.iter_mut() {
+        item.decor_mut().set_prefix("\n  ");
+    }
+    arr.set_trailing("\n");
+    arr.set_trailing_comma(true);
     fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
 }
