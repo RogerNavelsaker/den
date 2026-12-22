@@ -189,6 +189,12 @@ enum Commands {
         /// Path to a den.toml or directory containing .den/den.toml.
         path: Option<PathBuf>,
     },
+    /// Export the stacked environment as dotenv or json.
+    Export {
+        /// Output format: dotenv or json.
+        #[arg(default_value = "dotenv")]
+        format: String,
+    },
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -692,10 +698,15 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let has_secretspec = den_dir(root.as_deref()).join("secretspec.toml").exists();
-            let mut c = if has_secretspec {
+            let secretspec_file = den_dir(root.as_deref()).join("secretspec.toml");
+            let mut c = if secretspec_file.exists() {
                 let mut sc = Command::new("secretspec");
-                sc.arg("run").arg("--").arg(&cmd[0]).args(&cmd[1..]);
+                sc.arg("-c")
+                    .arg(&secretspec_file)
+                    .arg("run")
+                    .arg("--")
+                    .arg(&cmd[0])
+                    .args(&cmd[1..]);
                 sc
             } else {
                 let mut cc = Command::new(&cmd[0]);
@@ -765,7 +776,7 @@ fn main() -> ExitCode {
             let mut pc = Command::new("process-compose");
             pc.args(["process", "logs", &service, "-f"]).arg(&pc_file).current_dir(base_dir);
             if follow {
-                pc.arg("-f");
+                pc.arg("--follow");
             }
             match pc.status() {
                 Ok(s) => exit_code_from_status(s),
@@ -888,28 +899,51 @@ fn main() -> ExitCode {
             }
         }
         Commands::Doctor { json } => {
+            let has_bin = |b: &str| {
+                Command::new("which")
+                    .arg(b)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            };
             let nix_ok = Command::new("nix")
                 .arg("--version")
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
-            let direnv_ok = Command::new("which")
-                .arg("direnv")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let direnv_ok = has_bin("direnv");
+            let direnv_instant_ok = has_bin("direnv-instant");
+            let mvs_ok = has_bin("mvs");
+            let pc_ok = has_bin("process-compose");
+            let just_ok = has_bin("just");
+            let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
             if json {
                 println!(
                     "{}",
-                    json!({ "schema_version": 1, "nix": nix_ok, "direnv": direnv_ok, "manifest": has_repo })
+                    json!({
+                        "schema_version": 1,
+                        "nix": nix_ok,
+                        "direnv": direnv_ok,
+                        "direnv_instant": direnv_instant_ok,
+                        "mvs": mvs_ok,
+                        "process_compose": pc_ok,
+                        "just": just_ok,
+                        "secretspec": secretspec_ok,
+                        "manifest": has_repo
+                    })
                 );
             } else if !cli.quiet {
                 println!("{}", bold("den doctor"));
-                println!("  nix       : {}", if nix_ok { green("ok") } else { yellow("missing") });
-                println!("  direnv    : {}", if direnv_ok { green("ok") } else { yellow("missing") });
+                println!("  nix            : {}", if nix_ok { green("ok") } else { yellow("missing") });
+                println!("  direnv         : {}", if direnv_ok { green("ok") } else { yellow("missing") });
+                println!("  direnv-instant : {}", if direnv_instant_ok { green("ok") } else { yellow("missing") });
+                println!("  mvs            : {}", if mvs_ok { green("ok") } else { yellow("missing") });
+                println!("  process-compose: {}", if pc_ok { green("ok") } else { yellow("missing") });
+                println!("  just           : {}", if just_ok { green("ok") } else { yellow("missing") });
+                println!("  secretspec     : {}", if secretspec_ok { green("ok") } else { yellow("missing") });
                 println!(
-                    "  .den/den.toml: {}",
+                    "  .den/den.toml  : {}",
                     if has_repo { green("present") } else { yellow("not initialized") }
                 );
             }
@@ -975,7 +1009,12 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            match Command::new("secretspec")
+            let secretspec_file = den_dir(root.as_deref()).join("secretspec.toml");
+            let mut cmd = Command::new("secretspec");
+            if secretspec_file.exists() {
+                cmd.arg("-c").arg(&secretspec_file);
+            }
+            match cmd
                 .args(&args)
                 .current_dir(base_dir)
                 .envs(&env_map)
@@ -1022,6 +1061,44 @@ fn main() -> ExitCode {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
                     eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Export { format } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let host = worktree_den_host(root.as_deref());
+            let store_path = match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            match format.as_str() {
+                "json" => {
+                    println!("{}", json!({ "schema_version": 1, "env": env_map }));
+                    ExitCode::SUCCESS
+                }
+                "dotenv" => {
+                    for (k, v) in &env_map {
+                        println!("{k}={v}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                other => {
+                    eprintln!("den: unsupported export format '{other}' (use dotenv or json)");
                     ExitCode::from(1)
                 }
             }
