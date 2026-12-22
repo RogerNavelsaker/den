@@ -14,10 +14,10 @@ use clap_complete_nushell::Nushell;
 use serde_json::json;
 
 use crate::manifest::{
-    add_package_preserving_comments, allow_current_dir, allow_file_path, build_env,
-    default_config_path, default_manifest_path, den_dir, ensure_repo_allowed,
-    merged_manifest_strict, remove_package_preserving_comments, resolve_repo_root,
-    target_manifest_path,
+    add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
+    allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
+    ensure_repo_allowed, merged_manifest_strict, remove_input_preserving_comments,
+    remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
 use crate::shell::{
@@ -73,8 +73,19 @@ enum Commands {
     Revoke,
     /// Clear cached profile and rebuild.
     Reload,
-    /// Remove .den/.gc-root and .den/.cache to free Nix store space.
-    Gc,
+    /// Remove .den/.gc-root and .den/.cache (and optionally run nix store gc).
+    Gc {
+        #[arg(long)]
+        store: bool,
+    },
+    /// Show package metadata (version, description, outputs) via mvs or nix eval.
+    Show {
+        package: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch an interactive subshell inside the stacked den environment.
+    Shell,
     /// Search Nix packages (via mvs or nix search).
     Search {
         query: String,
@@ -107,6 +118,7 @@ enum Commands {
         async_build: bool,
     },
     /// Add a package to .den/den.toml.
+    #[command(alias = "install")]
     Add {
         package: String,
         #[arg(long)]
@@ -115,10 +127,16 @@ enum Commands {
         json: bool,
     },
     /// Remove a package from .den/den.toml.
+    #[command(alias = "uninstall")]
     Remove {
         package: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Manage flake [inputs] in den.toml (add, remove, update, list).
+    Input {
+        #[command(subcommand)]
+        action: InputCmd,
     },
     /// List all allowed den environments.
     Envs {
@@ -194,6 +212,21 @@ enum Commands {
         /// Output format: dotenv or json.
         #[arg(default_value = "dotenv")]
         format: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum InputCmd {
+    /// Add or update a flake input in den.toml (e.g. `den input add rn github:RogerNavelsaker/nixpkgs`).
+    Add { alias: String, url: String },
+    /// Remove a flake input from den.toml.
+    Remove { alias: String },
+    /// Update lockfile for [inputs].
+    Update,
+    /// List configured [inputs].
+    List {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -336,7 +369,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Gc => {
+        Commands::Gc { store } => {
             let base_dir = den_dir(root.as_deref());
             for rel in [".gc-root", ".cache"] {
                 let p = base_dir.join(rel);
@@ -348,9 +381,111 @@ fn main() -> ExitCode {
                 }
             }
             println!("{} {} gc-root and cache", green("removed"), base_dir.display());
+            if store {
+                match Command::new("nix").args(["store", "gc"]).status() {
+                    Ok(s) => return exit_code_from_status(s),
+                    Err(e) => {
+                        eprintln!("error running nix store gc: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             ExitCode::SUCCESS
         }
+        Commands::Show { package, json } => {
+            let attr = if let Some((alias, name)) = crate::nix::split_pkg_ref(&package) {
+                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                    if let Some(url) = merged.inputs.get(alias) {
+                        format!("{url}#{name}")
+                    } else {
+                        format!("nixpkgs#{name}")
+                    }
+                } else {
+                    format!("nixpkgs#{name}")
+                }
+            } else {
+                format!("nixpkgs#{package}")
+            };
+            let mut cmd = Command::new("nix");
+            cmd.args(["eval", "--json", &format!("{attr}.meta")]);
+            if !json {
+                let out = cmd.output();
+                match out {
+                    Ok(o) if o.status.success() => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                            let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                            let hp = v.get("homepage").and_then(|h| h.as_str()).unwrap_or("");
+                            println!("{}", bold(&package));
+                            if !desc.is_empty() {
+                                println!("  description: {desc}");
+                            }
+                            if !hp.is_empty() {
+                                println!("  homepage   : {hp}");
+                            }
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Ok(o) => {
+                        eprintln!("den: {}", String::from_utf8_lossy(&o.stderr).trim());
+                        return ExitCode::from(1);
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            match cmd.status() {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => emit_err(json, &e.to_string(), 1),
+            }
+        }
+        Commands::Shell => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let host = worktree_den_host(root.as_deref());
+            let store_path = match build_profile(&merged, root.as_deref()) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env_map = build_env(&merged, &host, store_path.as_deref());
+            let shell = env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+            match Command::new(&shell).envs(&env_map).status() {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Commands::Search { query, json } => {
+            if let Some((alias, q)) = crate::nix::split_pkg_ref(&query) {
+                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                    if let Some(url) = merged.inputs.get(alias) {
+                        let mut nix_cmd = Command::new("nix");
+                        nix_cmd.args(["search", url, q]);
+                        if json {
+                            nix_cmd.arg("--json");
+                        }
+                        return match nix_cmd.status() {
+                            Ok(s) => exit_code_from_status(s),
+                            Err(e) => emit_err(json, &e.to_string(), 1),
+                        };
+                    }
+                }
+            }
             let mut mvs_cmd = Command::new("mvs");
             mvs_cmd.args(["query", "search", &query]);
             if json {
@@ -627,6 +762,77 @@ fn main() -> ExitCode {
                     eprintln!("error: {e}");
                     ExitCode::from(1)
                 }
+            }
+        }
+        Commands::Input { action } => match action {
+            InputCmd::Add { alias, url } => {
+                let Some(p) = target_path else {
+                    eprintln!("error: no target den.toml");
+                    return ExitCode::from(1);
+                };
+                if let Err(e) = add_input_preserving_comments(&p, &alias, &url) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+                println!("{} input {alias} = {url} in {}", green("added"), p.display());
+                ExitCode::SUCCESS
+            }
+            InputCmd::Remove { alias } => {
+                let Some(p) = target_path else {
+                    eprintln!("error: no target den.toml");
+                    return ExitCode::from(1);
+                };
+                match remove_input_preserving_comments(&p, &alias) {
+                    Ok(true) => {
+                        println!("{} input {alias} from {}", green("removed"), p.display());
+                        ExitCode::SUCCESS
+                    }
+                    Ok(false) => {
+                        eprintln!("input '{alias}' not found in {}", p.display());
+                        ExitCode::from(1)
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            InputCmd::Update => {
+                if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(3);
+                }
+                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("den: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match lock_inputs(&merged, root.as_deref()) {
+                    Ok((lock_path, count)) => {
+                        println!("{} {} ({count} inputs)", green("updated"), lock_path.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("den: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            InputCmd::List { json } => {
+                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => return emit_err(json, &e, 1),
+                };
+                if json {
+                    println!("{}", json!({ "schema_version": 1, "inputs": merged.inputs }));
+                } else {
+                    for (k, v) in &merged.inputs {
+                        println!("{k} = {v}");
+                    }
+                }
+                ExitCode::SUCCESS
             }
         }
         Commands::Envs { json } => {

@@ -241,8 +241,18 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     if merged.allow_unfree {
         cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
     }
-    if !merged.substituters.is_empty() {
-        cmd.args(["--option", "extra-substituters", &merged.substituters.join(" ")]);
+    if merged.allow_broken {
+        cmd.env("NIXPKGS_ALLOW_BROKEN", "1");
+    }
+    if merged.allow_insecure {
+        cmd.env("NIXPKGS_ALLOW_INSECURE", "1");
+    }
+    let mut subs = merged.substituters.clone();
+    for c in &merged.cachix {
+        subs.push(format!("https://{c}.cachix.org"));
+    }
+    if !subs.is_empty() {
+        cmd.args(["--option", "extra-substituters", &subs.join(" ")]);
     }
     if !merged.trusted_public_keys.is_empty() {
         cmd.args([
