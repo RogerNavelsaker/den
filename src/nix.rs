@@ -369,6 +369,10 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
             }
         }
     }
+    locked.insert(
+        "packages_hash".to_string(),
+        crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes()),
+    );
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
     let lock_path = base_dir.join("den.lock");
     let tmp_path = base_dir.join("den.lock.tmp");
@@ -400,8 +404,19 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
     }
     for k in locked.keys() {
-        if k != "nixpkgs" && k != "mvs_solve" && !k.starts_with("url:") && !merged.inputs.contains_key(k) {
+        if k != "nixpkgs"
+            && k != "mvs_solve"
+            && k != "packages_hash"
+            && !k.starts_with("url:")
+            && !merged.inputs.contains_key(k)
+        {
             issues.push(format!("stale:{k}"));
+        }
+    }
+    if let Some(saved_pkg_hash) = locked.get("packages_hash") {
+        let cur_pkg_hash = crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes());
+        if saved_pkg_hash != &cur_pkg_hash {
+            issues.push("drift:packages".to_string());
         }
     }
     if !locked.contains_key("nixpkgs") {

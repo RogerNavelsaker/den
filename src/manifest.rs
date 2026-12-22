@@ -86,9 +86,11 @@ pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
         if !manifest_path.exists() {
             continue;
         }
-        let root = manifest_path
+        let Some(root) = manifest_path
             .parent()
-            .and_then(|d| if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent() } else { Some(d) })?;
+            .and_then(|d| if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent() } else { Some(d) }) else {
+            continue;
+        };
         let dir_match = root.file_name().and_then(|n| n.to_str()) == Some(target);
         let name_match = load_manifest_strict(&manifest_path)
             .ok()
