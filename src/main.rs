@@ -168,7 +168,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Pass-through to process-compose (-f .den/process-compose.yaml).
+    /// Pass-through to process-compose.
     Services {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -178,7 +178,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Pass-through to just (-f .den/justfile).
+    /// Pass-through to just.
     #[command(alias = "scripts")]
     Tasks {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

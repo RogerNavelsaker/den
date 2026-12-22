@@ -98,7 +98,7 @@ pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<
     let key = manifest_hash_hex(merged, root);
     let cached = fs::read_to_string(&cache_file).ok()?;
     let (ckey, cpath) = cached.trim().split_once('\t')?;
-    (ckey == key && Path::new(cpath).exists()).then(|| cpath.to_string())
+    (ckey == key && cpath.starts_with("/nix/store/") && Path::new(cpath).exists()).then(|| cpath.to_string())
 }
 
 pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option<String>, String> {

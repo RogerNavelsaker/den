@@ -104,7 +104,11 @@ pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
 
 pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathBuf> {
     if use_default {
-        return None;
+        return default_manifest_path().and_then(|p| {
+            p.parent()
+                .and_then(|d| if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent() } else { Some(d) })
+                .map(|d| d.to_path_buf())
+        });
     }
     if let Some(r) = repo {
         let s = r.to_string_lossy();
