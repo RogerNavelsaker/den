@@ -92,3 +92,11 @@ pub fn exit_code_from_status(status: ExitStatus) -> ExitCode {
     }
     ExitCode::from(1)
 }
+
+pub fn is_pid_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
