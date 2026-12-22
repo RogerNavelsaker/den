@@ -28,9 +28,15 @@ pub struct DenManifest {
     #[serde(default)]
     pub substituters: Vec<String>,
     #[serde(default)]
+    pub cachix: Vec<String>,
+    #[serde(default)]
     pub trusted_public_keys: Vec<String>,
     #[serde(default)]
     pub allow_unfree: bool,
+    #[serde(default)]
+    pub allow_broken: bool,
+    #[serde(default)]
+    pub allow_insecure: bool,
     #[serde(default)]
     pub on_enter: Option<String>,
     #[serde(default)]
@@ -162,9 +168,16 @@ pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     dst.scripts.extend(src.scripts);
     dst.services.extend(src.services);
     dst.substituters.extend(src.substituters);
+    dst.cachix.extend(src.cachix);
     dst.trusted_public_keys.extend(src.trusted_public_keys);
     if src.allow_unfree {
         dst.allow_unfree = true;
+    }
+    if src.allow_broken {
+        dst.allow_broken = true;
+    }
+    if src.allow_insecure {
+        dst.allow_insecure = true;
     }
     if src.on_enter.is_some() {
         dst.on_enter = src.on_enter;
@@ -270,12 +283,19 @@ pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
         buf.push_str(s);
         buf.push('\n');
     }
+    for c in &merged.cachix {
+        buf.push_str("cachix:");
+        buf.push_str(c);
+        buf.push('\n');
+    }
     for k in &merged.trusted_public_keys {
         buf.push_str("key:");
         buf.push_str(k);
         buf.push('\n');
     }
     buf.push_str(if merged.allow_unfree { "unfree:1\n" } else { "unfree:0\n" });
+    buf.push_str(if merged.allow_broken { "broken:1\n" } else { "broken:0\n" });
+    buf.push_str(if merged.allow_insecure { "insecure:1\n" } else { "insecure:0\n" });
     let base = den_dir(root);
     if let Ok(lock) = fs::read_to_string(base.join("den.lock")) {
         buf.push_str("lock:");
@@ -470,4 +490,35 @@ pub fn remove_package_preserving_comments(path: &Path, package: &str) -> Result<
     }
     fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
+}
+
+pub fn add_input_preserving_comments(path: &Path, alias: &str, url: &str) -> Result<(), String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !doc.contains_key("inputs") {
+        doc["inputs"] = toml_edit::table();
+    }
+    let tbl = doc["inputs"]
+        .as_table_mut()
+        .ok_or_else(|| format!("{}: 'inputs' is not a table", path.display()))?;
+    tbl.insert(alias, toml_edit::value(url));
+    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn remove_input_preserving_comments(path: &Path, alias: &str) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(tbl) = doc.get_mut("inputs").and_then(|i| i.as_table_mut()) else {
+        return Ok(false);
+    };
+    let removed = tbl.remove(alias).is_some();
+    if removed {
+        fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(removed)
 }
