@@ -168,7 +168,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Pass-through to process-compose.
+    /// Pass-through to process-compose (-f .den/process-compose.yaml).
     Services {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -178,7 +178,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Pass-through to just.
+    /// Pass-through to just (-f .den/justfile).
     #[command(alias = "scripts")]
     Tasks {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -761,8 +761,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
-            pc.args(["process", "logs", &service]).current_dir(base_dir);
+            pc.args(["process", "logs", &service, "-f"]).arg(&pc_file).current_dir(base_dir);
             if follow {
                 pc.arg("-f");
             }
@@ -796,7 +797,10 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
+            let just_file = den_dir(root.as_deref()).join("justfile");
             match Command::new("just")
+                .arg("-f")
+                .arg(&just_file)
                 .arg(name)
                 .args(args)
                 .current_dir(base_dir)
@@ -832,8 +836,10 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
-                .args(["up", "-D"])
+                .args(["up", "-D", "-f"])
+                .arg(&pc_file)
                 .current_dir(base_dir)
                 .envs(&env_map)
                 .status()
@@ -850,8 +856,9 @@ fn main() -> ExitCode {
                 return emit_err(json, &e, 3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
-            pc.args(["process", "list"]).current_dir(base_dir);
+            pc.args(["process", "list", "-f"]).arg(&pc_file).current_dir(base_dir);
             if json {
                 pc.args(["--output", "json"]);
             }
@@ -866,8 +873,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
-                .arg("down")
+                .args(["down", "-f"])
+                .arg(&pc_file)
                 .current_dir(base_dir)
                 .status()
             {
@@ -928,7 +937,10 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
+            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
+                .arg("-f")
+                .arg(&pc_file)
                 .args(&args)
                 .current_dir(base_dir)
                 .envs(&env_map)
@@ -998,7 +1010,10 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
+            let just_file = den_dir(root.as_deref()).join("justfile");
             match Command::new("just")
+                .arg("-f")
+                .arg(&just_file)
                 .args(&args)
                 .current_dir(base_dir)
                 .envs(&env_map)
