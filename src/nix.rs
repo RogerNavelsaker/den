@@ -238,27 +238,27 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     cmd.args(["build", "--impure", "--out-link"]);
     cmd.arg(&gc_root);
     cmd.args(["--print-out-paths", "--expr", &expr]);
-    if merged.allow_unfree {
+    if merged.options.allow_unfree {
         cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
     }
-    if merged.allow_broken {
+    if merged.options.allow_broken {
         cmd.env("NIXPKGS_ALLOW_BROKEN", "1");
     }
-    if merged.allow_insecure {
+    if merged.options.allow_insecure {
         cmd.env("NIXPKGS_ALLOW_INSECURE", "1");
     }
-    let mut subs = merged.substituters.clone();
-    for c in &merged.cachix {
+    let mut subs = merged.cache.substituters.clone();
+    for c in &merged.cache.cachix {
         subs.push(format!("https://{c}.cachix.org"));
     }
     if !subs.is_empty() {
         cmd.args(["--option", "extra-substituters", &subs.join(" ")]);
     }
-    if !merged.trusted_public_keys.is_empty() {
+    if !merged.cache.trusted_public_keys.is_empty() {
         cmd.args([
             "--option",
             "extra-trusted-public-keys",
-            &merged.trusted_public_keys.join(" "),
+            &merged.cache.trusted_public_keys.join(" "),
         ]);
     }
     let done = Arc::new(AtomicBool::new(false));
