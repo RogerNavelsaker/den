@@ -293,7 +293,7 @@ pub fn merged_manifest_strict(
     let repo_no_default = if let Some(ref root) = repo_root {
         let rm = root.join(".den/den.toml");
         if rm.exists() {
-            load_manifest_strict(&rm).map(|m| m.no_default).unwrap_or(false)
+            load_manifest_strict(&rm)?.no_default
         } else {
             false
         }

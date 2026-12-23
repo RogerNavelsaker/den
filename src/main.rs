@@ -726,6 +726,9 @@ fn main() -> ExitCode {
                             if cli.use_default {
                                 bg.arg("--default");
                             }
+                            if cli.no_default {
+                                bg.arg("--no-default");
+                            }
                             if let Some(ref r) = cli.repo {
                                 bg.arg("--repo").arg(r);
                             }
