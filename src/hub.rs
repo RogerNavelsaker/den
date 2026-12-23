@@ -222,6 +222,16 @@ pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
 }
 
 fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String> {
+    if let Ok(meta) = src.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to copy symlink {}", src.display()));
+        }
+    }
+    if let Ok(meta) = dst.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink {}", dst.display()));
+        }
+    }
     if src.is_file() {
         fs::copy(src, dst).map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
     } else if remove_missing && dst.exists() {
