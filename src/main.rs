@@ -338,17 +338,22 @@ fn main() -> ExitCode {
     let target_path = target_manifest_path(cli.use_default, cli.repo.as_deref());
 
     if cli.locked {
-        if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
-            match check_lock(&merged, root.as_deref()) {
-                Ok(issues) if issues.is_empty() => {}
-                Ok(issues) => {
-                    eprintln!("den: --locked failed: {}", issues.join(", "));
-                    return ExitCode::from(1);
-                }
-                Err(e) => {
-                    eprintln!("den: --locked failed: {e}");
-                    return ExitCode::from(1);
-                }
+        let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("den: --locked failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match check_lock(&merged, root.as_deref()) {
+            Ok(issues) if issues.is_empty() => {}
+            Ok(issues) => {
+                eprintln!("den: --locked failed: {}", issues.join(", "));
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("den: --locked failed: {e}");
+                return ExitCode::from(1);
             }
         }
     }
@@ -1659,8 +1664,12 @@ fn main() -> ExitCode {
                     }
                 }
                 let abs = fs::canonicalize(&p).unwrap_or(p);
-                let body = format!("default = {:?}\n", abs.display().to_string());
-                if let Err(e) = fs::write(&cfg, body) {
+                let existing = fs::read_to_string(&cfg).unwrap_or_default();
+                let mut doc = existing
+                    .parse::<toml_edit::DocumentMut>()
+                    .unwrap_or_default();
+                doc["default"] = toml_edit::value(abs.display().to_string());
+                if let Err(e) = fs::write(&cfg, doc.to_string()) {
                     eprintln!("error writing {}: {e}", cfg.display());
                     return ExitCode::from(1);
                 }
