@@ -36,6 +36,8 @@ pub struct DenManifest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub no_default: bool,
+    #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
@@ -252,19 +254,34 @@ fn load_with_includes(
 
 pub fn merged_manifest_strict(
     use_default: bool,
+    no_default: bool,
     repo: Option<&Path>,
 ) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
     let mut sources = Vec::new();
     let mut merged = DenManifest::default();
     let mut visited = BTreeSet::new();
 
-    if let Some(def) = default_manifest_path() {
-        if def.exists() {
-            load_with_includes(&def, &mut merged, &mut visited, &mut sources, true)?;
+    let repo_root = resolve_repo_root(use_default, repo);
+    let repo_no_default = if let Some(ref root) = repo_root {
+        let rm = root.join(".den/den.toml");
+        if rm.exists() {
+            load_manifest_strict(&rm).map(|m| m.no_default).unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !no_default && !repo_no_default {
+        if let Some(def) = default_manifest_path() {
+            if def.exists() {
+                load_with_includes(&def, &mut merged, &mut visited, &mut sources, true)?;
+            }
         }
     }
 
-    if let Some(root) = resolve_repo_root(use_default, repo) {
+    if let Some(root) = repo_root {
         let repo_manifest = root.join(".den/den.toml");
         if repo_manifest.exists() {
             load_with_includes(&repo_manifest, &mut merged, &mut visited, &mut sources, false)?;

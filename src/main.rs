@@ -49,6 +49,9 @@ struct Cli {
     /// Target the global default den (~/.config/den/den.toml) instead of the repo den.
     #[arg(short = 'D', long = "default", global = true)]
     use_default: bool,
+    /// Do not stack the global default/base den.
+    #[arg(long = "no-default", global = true)]
+    no_default: bool,
     /// Target a specific repo path or named den environment.
     #[arg(short = 'r', short_alias = 'e', long = "repo", alias = "env", global = true)]
     repo: Option<PathBuf>,
@@ -218,6 +221,22 @@ enum Commands {
         #[arg(default_value = "dotenv")]
         format: String,
     },
+    /// Build the stacked Nix profile and link ./result (or --out).
+    Build {
+        /// Output symlink path (defaults to ./result).
+        #[arg(short = 'o', long = "out", default_value = "result")]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build and push the profile closure to Cachix.
+    Publish {
+        /// Cachix cache name (defaults to first entry in [cache].cachix).
+        #[arg(short = 'c', long = "cache")]
+        cache: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -255,7 +274,7 @@ fn main() -> ExitCode {
     let target_path = target_manifest_path(cli.use_default, cli.repo.as_deref());
 
     if cli.locked {
-        if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+        if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
             match check_lock(&merged, root.as_deref()) {
                 Ok(issues) if issues.is_empty() => {}
                 Ok(issues) => {
@@ -372,7 +391,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -415,7 +434,7 @@ fn main() -> ExitCode {
         }
         Commands::Show { package, json } => {
             let attr = if let Some((alias, name)) = crate::nix::split_pkg_ref(&package) {
-                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
                         format!("{url}#{name}")
                     } else {
@@ -466,7 +485,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -493,7 +512,7 @@ fn main() -> ExitCode {
         }
         Commands::Search { query, json } => {
             if let Some((alias, q)) = crate::nix::split_pkg_ref(&query) {
-                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
                         let mut nix_cmd = Command::new("nix");
                         nix_cmd.args(["search", url, q]);
@@ -565,7 +584,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
-            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -615,7 +634,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             let t0 = std::time::Instant::now();
-            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -835,7 +854,7 @@ fn main() -> ExitCode {
                     eprintln!("den: {e}");
                     return ExitCode::from(3);
                 }
-                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("den: {e}");
@@ -854,7 +873,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::List { json } => {
-                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => return emit_err(json, &e, 1),
                 };
@@ -893,7 +912,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -921,7 +940,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -965,7 +984,7 @@ fn main() -> ExitCode {
             if let Err(e) = ensure_repo_allowed(root.as_deref()) {
                 return emit_err(json, &e, 3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
@@ -1056,7 +1075,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1095,7 +1114,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1183,7 +1202,7 @@ fn main() -> ExitCode {
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
-            let lock_ok = merged_manifest_strict(cli.use_default, cli.repo.as_deref())
+            let lock_ok = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
                 .ok()
                 .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
                 .map(|issues| issues.is_empty())
@@ -1233,7 +1252,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1271,7 +1290,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1311,7 +1330,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1349,7 +1368,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.repo.as_deref()) {
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1380,6 +1399,69 @@ fn main() -> ExitCode {
                     eprintln!("den: unsupported export format '{other}' (use dotenv or json)");
                     ExitCode::from(1)
                 }
+            }
+        }
+        Commands::Build { out, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                return emit_err(json, &e, 3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            match build_profile(&merged, root.as_deref()) {
+                Ok(Some(sp)) => {
+                    if out.exists() || out.symlink_metadata().is_ok() {
+                        let _ = fs::remove_file(&out);
+                    }
+                    #[cfg(unix)]
+                    if let Err(e) = std::os::unix::fs::symlink(&sp, &out) {
+                        return emit_err(json, &format!("{}: {e}", out.display()), 1);
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            json!({ "schema_version": 1, "store_path": sp, "out": out.display().to_string() })
+                        );
+                    } else {
+                        println!("{} {} -> {sp}", green("built"), out.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => emit_err(json, "empty profile (no packages or den.nix)", 1),
+                Err(e) => emit_err(json, &e, 2),
+            }
+        }
+        Commands::Publish { cache, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                return emit_err(json, &e, 3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            let Some(cache_name) = cache.or_else(|| merged.cache.cachix.first().cloned()) else {
+                return emit_err(json, "no cachix cache specified (pass --cache or set [cache].cachix)", 1);
+            };
+            let sp = match build_profile(&merged, root.as_deref()) {
+                Ok(Some(sp)) => sp,
+                Ok(None) => return emit_err(json, "empty profile (no packages or den.nix)", 1),
+                Err(e) => return emit_err(json, &e, 2),
+            };
+            match Command::new("cachix").args(["push", &cache_name, &sp]).status() {
+                Ok(s) if s.success() => {
+                    if json {
+                        println!(
+                            "{}",
+                            json!({ "schema_version": 1, "cache": cache_name, "store_path": sp })
+                        );
+                    } else {
+                        println!("{} {sp} -> {cache_name}", green("published"));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => emit_err(json, &format!("failed to run cachix: {e}"), 1),
             }
         }
         Commands::Default { path } => {
