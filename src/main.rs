@@ -238,6 +238,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Build an OCI image (streamLayeredImage) of the profile; `./result` links the stream script.
+    Containerize {
+        /// Image reference `name[:tag]` (tag defaults to `latest`).
+        #[arg(long, default_value = "den-env:latest")]
+        tag: String,
+        /// Pipe the image into `docker load` (or `podman load` if docker is absent).
+        #[arg(long)]
+        load: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Copy a DenHub entry (<hub>:<name> or <name> with configured hub) into .den/. Never builds unless --allow.
     Pull {
         /// Hub entry: `<hub>:<name>`, or `<name>` for the configured hub.
@@ -1499,6 +1510,46 @@ fn main() -> ExitCode {
                 }
                 Err((code, msg)) => emit_err(json, &msg, code),
             }
+        }
+        Commands::Containerize { tag, load, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                return emit_err(json, &e, 3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            let stream_script = match nix::containerize(&merged, root.as_deref(), &tag) {
+                Ok(p) => p,
+                Err(e) => return emit_err(json, &e, 2),
+            };
+            let result = PathBuf::from("result");
+            if result.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&result);
+            }
+            #[cfg(unix)]
+            if let Err(e) = std::os::unix::fs::symlink(&stream_script, &result) {
+                return emit_err(json, &format!("result: {e}"), 1);
+            }
+            let loader = if load {
+                match nix::load_image(&stream_script) {
+                    Ok(l) => Some(l),
+                    Err(e) => return emit_err(json, &e, 2),
+                }
+            } else {
+                None
+            };
+            if json {
+                println!(
+                    "{}",
+                    json!({ "schema_version": 1, "image": tag, "stream_script": stream_script })
+                );
+            } else if let Some(l) = loader {
+                println!("{} {tag} via {l} -> {stream_script}", green("loaded"));
+            } else {
+                println!("{} {tag} -> {}", green("containerized"), result.display());
+            }
+            ExitCode::SUCCESS
         }
         Commands::Pull { target, force, allow } => {
             let dest_root = root.clone().unwrap_or_else(|| PathBuf::from("."));
