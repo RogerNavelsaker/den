@@ -403,10 +403,18 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
             issues.push(format!("stale:{k}"));
         }
     }
-    if let Some(saved_pkg_hash) = locked.get("packages_hash") {
-        let cur_pkg_hash = crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes());
-        if saved_pkg_hash != &cur_pkg_hash {
-            issues.push("drift:packages".to_string());
+    match locked.get("packages_hash") {
+        Some(saved_pkg_hash) => {
+            let cur_pkg_hash = crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes());
+            if saved_pkg_hash != &cur_pkg_hash {
+                issues.push("drift:packages".to_string());
+            }
+        }
+        None => issues.push("missing:packages_hash".to_string()),
+    }
+    for alias in merged.envs.keys() {
+        if !locked.contains_key(&format!("hub:{alias}")) {
+            issues.push(format!("missing:hub:{alias}"));
         }
     }
     if !locked.contains_key("nixpkgs") {
