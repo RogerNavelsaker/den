@@ -215,14 +215,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         String::new()
     };
 
-    let base_pkgs = if let Some(np_url) = locked.get("nixpkgs").and_then(|m| extract_locked_url(m)) {
-        format!(
-            "let pkgs = (builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}; in with pkgs; ",
-            nix_str_escape(&np_url)
-        )
-    } else {
-        "let pkgs = import <nixpkgs> {}; in with pkgs; ".to_string()
-    };
+    let base_pkgs = format!("{}with pkgs; ", nixpkgs_prelude(&locked));
 
     let expr = format!(
         "{base_pkgs}{let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{nix_extra}; }}"
@@ -234,29 +227,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     cmd.args(["build", "--impure", "--out-link"]);
     cmd.arg(&gc_root);
     cmd.args(["--print-out-paths", "--expr", &expr]);
-    if merged.options.allow_unfree {
-        cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
-    }
-    if merged.options.allow_broken {
-        cmd.env("NIXPKGS_ALLOW_BROKEN", "1");
-    }
-    if merged.options.allow_insecure {
-        cmd.env("NIXPKGS_ALLOW_INSECURE", "1");
-    }
-    let mut subs = merged.cache.substituters.clone();
-    for c in &merged.cache.cachix {
-        subs.push(format!("https://{c}.cachix.org"));
-    }
-    if !subs.is_empty() {
-        cmd.args(["--option", "extra-substituters", &subs.join(" ")]);
-    }
-    if !merged.cache.trusted_public_keys.is_empty() {
-        cmd.args([
-            "--option",
-            "extra-trusted-public-keys",
-            &merged.cache.trusted_public_keys.join(" "),
-        ]);
-    }
+    apply_nix_options(&mut cmd, merged);
     let done = Arc::new(AtomicBool::new(false));
     let show_spinner = std::io::IsTerminal::is_terminal(&std::io::stderr()) && !is_agent_or_ci();
     let spinner_handle = if show_spinner {
@@ -429,4 +400,160 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         issues.push("missing:nixpkgs".to_string());
     }
     Ok(issues)
+}
+
+/// `let pkgs = ...; in ` prelude: the locked nixpkgs when pinned in den.lock, else `<nixpkgs>`.
+fn nixpkgs_prelude(locked: &BTreeMap<String, String>) -> String {
+    if let Some(np_url) = locked.get("nixpkgs").and_then(|m| extract_locked_url(m)) {
+        format!(
+            "let pkgs = (builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}; in ",
+            nix_str_escape(&np_url)
+        )
+    } else {
+        "let pkgs = import <nixpkgs> {}; in ".to_string()
+    }
+}
+
+/// Applies `[options]` env vars and `[cache]` substituters to a `nix build` command.
+fn apply_nix_options(cmd: &mut Command, merged: &DenManifest) {
+    if merged.options.allow_unfree {
+        cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+    }
+    if merged.options.allow_broken {
+        cmd.env("NIXPKGS_ALLOW_BROKEN", "1");
+    }
+    if merged.options.allow_insecure {
+        cmd.env("NIXPKGS_ALLOW_INSECURE", "1");
+    }
+    let mut subs = merged.cache.substituters.clone();
+    for c in &merged.cache.cachix {
+        subs.push(format!("https://{c}.cachix.org"));
+    }
+    if !subs.is_empty() {
+        cmd.args(["--option", "extra-substituters", &subs.join(" ")]);
+    }
+    if !merged.cache.trusted_public_keys.is_empty() {
+        cmd.args([
+            "--option",
+            "extra-trusted-public-keys",
+            &merged.cache.trusted_public_keys.join(" "),
+        ]);
+    }
+}
+
+/// Splits `name[:tag]`; a trailing `:segment` containing `/` is a registry port, not a tag.
+pub fn parse_image_ref(image: &str) -> Result<(String, String), String> {
+    let (name, tag) = match image.rsplit_once(':') {
+        Some((n, t)) if !t.is_empty() && !t.contains('/') => (n, t),
+        _ => (image, "latest"),
+    };
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err(format!("invalid image name '{image}'"));
+    }
+    if !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return Err(format!("invalid image tag '{tag}'"));
+    }
+    Ok((name.to_string(), tag.to_string()))
+}
+
+/// Nix expression for a streamLayeredImage whose only content is the built profile `store_path`.
+/// Deliberately sets no host env (no DEN_HOST, no build_env()).
+pub fn container_expr(prelude: &str, store_path: &str, name: &str, tag: &str) -> String {
+    format!(
+        "{prelude}pkgs.dockerTools.streamLayeredImage {{ name = {}; tag = {}; contents = [ (builtins.storePath {}) ]; config.Env = [ \"PATH=/bin\" ]; }}",
+        nix_str_escape(name),
+        nix_str_escape(tag),
+        nix_str_escape(store_path),
+    )
+}
+
+/// Builds the profile, then a streamLayeredImage script for it. Returns `(stream_script_path)`.
+pub fn containerize(merged: &DenManifest, root: Option<&Path>, image: &str) -> Result<String, String> {
+    let (name, tag) = parse_image_ref(image)?;
+    let store_path = match build_profile(merged, root)? {
+        Some(sp) => sp,
+        None => return Err("empty profile (no packages or den.nix)".to_string()),
+    };
+    let locked: BTreeMap<String, String> = {
+        let lock_path = den_dir(root).join("den.lock");
+        match fs::read_to_string(&lock_path) {
+            Ok(raw) => toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?,
+            Err(_) => BTreeMap::new(),
+        }
+    };
+    let expr = container_expr(&nixpkgs_prelude(&locked), &store_path, &name, &tag);
+    let mut cmd = Command::new("nix");
+    cmd.args(["build", "--impure", "--no-link", "--print-out-paths", "--expr", &expr]);
+    apply_nix_options(&mut cmd, merged);
+    let out = cmd.output().map_err(|e| format!("failed to run nix: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nix build failed:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Pipes `stream_script`'s tarball into `docker load`, or `podman load` when docker is absent.
+/// Returns the loader used.
+pub fn load_image(stream_script: &str) -> Result<&'static str, String> {
+    let loader = if Command::new("docker").arg("--version").output().is_ok() {
+        "docker"
+    } else {
+        "podman"
+    };
+    let mut stream = Command::new(stream_script)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{stream_script}: {e}"))?;
+    let pipe = stream.stdout.take().ok_or("stream script has no stdout")?;
+    let load = Command::new(loader)
+        .arg("load")
+        .stdin(pipe)
+        .status()
+        .map_err(|e| format!("failed to run {loader} load: {e}"))?;
+    let stream_status = stream.wait().map_err(|e| format!("stream script: {e}"))?;
+    if !stream_status.success() {
+        return Err("stream script failed".to_string());
+    }
+    if !load.success() {
+        return Err(format!("{loader} load failed"));
+    }
+    Ok(loader)
+}
+
+#[cfg(test)]
+mod container_tests {
+    use super::*;
+
+    #[test]
+    fn parse_image_ref_splits_tag_and_defaults_latest() {
+        assert_eq!(parse_image_ref("app:1.2").unwrap(), ("app".into(), "1.2".into()));
+        assert_eq!(parse_image_ref("app").unwrap(), ("app".into(), "latest".into()));
+        assert_eq!(
+            parse_image_ref("reg.io:5000/app").unwrap(),
+            ("reg.io:5000/app".into(), "latest".into())
+        );
+        assert_eq!(
+            parse_image_ref("reg.io:5000/app:v2").unwrap(),
+            ("reg.io:5000/app".into(), "v2".into())
+        );
+        assert!(parse_image_ref("").is_err());
+        assert!(parse_image_ref("a b:tag").is_err());
+        assert!(parse_image_ref("app:bad tag").is_err());
+    }
+
+    #[test]
+    fn container_expr_uses_only_profile_and_pure_path_env() {
+        let expr = container_expr(
+            "let pkgs = import <nixpkgs> {}; in ",
+            "/nix/store/abc-den-env",
+            "app",
+            "v1",
+        );
+        assert!(expr.contains("pkgs.dockerTools.streamLayeredImage"));
+        assert!(expr.contains("name = \"app\";"));
+        assert!(expr.contains("tag = \"v1\";"));
+        assert!(expr.contains("contents = [ (builtins.storePath \"/nix/store/abc-den-env\") ];"));
+        assert!(expr.contains("config.Env = [ \"PATH=/bin\" ];"));
+        assert!(!expr.contains("DEN_HOST"));
+    }
 }
