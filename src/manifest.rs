@@ -220,6 +220,16 @@ pub fn source_label(path: &Path, name: Option<&str>, is_base: bool) -> String {
         .to_string()
 }
 
+/// Maps one `include` entry to the manifest file it names.
+/// `hub:<name>` resolves inside the DenHub cache; anything else is relative to `base_dir`.
+fn resolve_include(base_dir: &Path, inc: &str) -> Result<PathBuf, String> {
+    if let Some(name) = inc.strip_prefix("hub:") {
+        return crate::hub::resolve_hub_include(name);
+    }
+    let raw = base_dir.join(inc);
+    Ok(if raw.is_dir() { raw.join(".den/den.toml") } else { raw })
+}
+
 fn load_with_includes(
     path: &Path,
     merged: &mut DenManifest,
@@ -235,12 +245,7 @@ fn load_with_includes(
     let label = source_label(path, m.name.as_deref(), is_base);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     for inc in &m.include {
-        let raw_inc = base_dir.join(inc);
-        let inc_path = if raw_inc.is_dir() {
-            raw_inc.join(".den/den.toml")
-        } else {
-            raw_inc
-        };
+        let inc_path = resolve_include(base_dir, inc)?;
         if inc_path.exists() {
             load_with_includes(&inc_path, merged, visited, layers, false)?;
         } else {
@@ -375,12 +380,7 @@ fn append_allow_bytes(
     if let Ok(m) = load_manifest_strict(manifest) {
         let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
         for inc in &m.include {
-            let raw_inc = base_dir.join(inc);
-            let inc_path = if raw_inc.is_dir() {
-                raw_inc.join(".den/den.toml")
-            } else {
-                raw_inc
-            };
+            let inc_path = resolve_include(base_dir, inc)?;
             buf.extend_from_slice(b"\n--inc--\n");
             append_allow_bytes(&inc_path, buf, visited)?;
         }

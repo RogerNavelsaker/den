@@ -1,3 +1,4 @@
+mod hub;
 mod manifest;
 mod nix;
 mod shell;
@@ -14,7 +15,7 @@ use clap_complete_nushell::Nushell;
 use serde_json::json;
 
 use crate::manifest::{
-    add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
+    DenManifest, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
     ensure_repo_allowed, merged_manifest_strict, remove_input_preserving_comments,
     remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
@@ -237,6 +238,25 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Copy a DenHub entry (<hub>:<name> or <name> with configured hub) into .den/. Never builds unless --allow.
+    Pull {
+        /// Hub entry: `<hub>:<name>`, or `<name>` for the configured hub.
+        target: String,
+        /// Overwrite an existing .den/den.toml.
+        #[arg(long)]
+        force: bool,
+        /// Trust the pulled den (den allow), then build ./result.
+        #[arg(long)]
+        allow: bool,
+    },
+    /// Copy .den/{den.toml,den.lock,den.nix} into a DenHub entry, commit, and push.
+    Push {
+        /// Hub entry: `<hub>:<name>` or `<name>`. Defaults to the configured hub and .den/den.toml name.
+        target: Option<String>,
+        /// Also build and `cachix push` the profile (opt-in).
+        #[arg(long)]
+        publish: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -252,6 +272,39 @@ enum InputCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Builds the merged profile and points `out` at the resulting store path.
+fn build_and_link(merged: &DenManifest, root: Option<&Path>, out: &Path) -> Result<String, (u8, String)> {
+    let sp = match build_profile(merged, root) {
+        Ok(Some(sp)) => sp,
+        Ok(None) => return Err((1, "empty profile (no packages or den.nix)".to_string())),
+        Err(e) => return Err((2, e)),
+    };
+    if out.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(out);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sp, out).map_err(|e| (1, format!("{}: {e}", out.display())))?;
+    Ok(sp)
+}
+
+/// Builds the merged profile and pushes it to `cache` (or the first `[cache].cachix` entry).
+/// Returns `(cache_name, store_path)`.
+fn publish_profile(merged: &DenManifest, root: Option<&Path>, cache: Option<String>) -> Result<(String, String), (u8, String)> {
+    let cache_name = cache
+        .or_else(|| merged.cache.cachix.first().cloned())
+        .ok_or((1, "no cachix cache specified (pass --cache or set [cache].cachix)".to_string()))?;
+    let sp = match build_profile(merged, root) {
+        Ok(Some(sp)) => sp,
+        Ok(None) => return Err((1, "empty profile (no packages or den.nix)".to_string())),
+        Err(e) => return Err((2, e)),
+    };
+    match Command::new("cachix").args(["push", &cache_name, &sp]).status() {
+        Ok(s) if s.success() => Ok((cache_name, sp)),
+        Ok(s) => Err((s.code().map_or(1, |c| (c & 0xff) as u8), "cachix push failed".to_string())),
+        Err(e) => Err((1, format!("failed to run cachix: {e}"))),
+    }
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -1409,15 +1462,8 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
-            match build_profile(&merged, root.as_deref()) {
-                Ok(Some(sp)) => {
-                    if out.exists() || out.symlink_metadata().is_ok() {
-                        let _ = fs::remove_file(&out);
-                    }
-                    #[cfg(unix)]
-                    if let Err(e) = std::os::unix::fs::symlink(&sp, &out) {
-                        return emit_err(json, &format!("{}: {e}", out.display()), 1);
-                    }
+            match build_and_link(&merged, root.as_deref(), &out) {
+                Ok(sp) => {
                     if json {
                         println!(
                             "{}",
@@ -1428,8 +1474,7 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Ok(None) => emit_err(json, "empty profile (no packages or den.nix)", 1),
-                Err(e) => emit_err(json, &e, 2),
+                Err((code, msg)) => emit_err(json, &msg, code),
             }
         }
         Commands::Publish { cache, json } => {
@@ -1440,16 +1485,8 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
-            let Some(cache_name) = cache.or_else(|| merged.cache.cachix.first().cloned()) else {
-                return emit_err(json, "no cachix cache specified (pass --cache or set [cache].cachix)", 1);
-            };
-            let sp = match build_profile(&merged, root.as_deref()) {
-                Ok(Some(sp)) => sp,
-                Ok(None) => return emit_err(json, "empty profile (no packages or den.nix)", 1),
-                Err(e) => return emit_err(json, &e, 2),
-            };
-            match Command::new("cachix").args(["push", &cache_name, &sp]).status() {
-                Ok(s) if s.success() => {
+            match publish_profile(&merged, root.as_deref(), cache) {
+                Ok((cache_name, sp)) => {
                     if json {
                         println!(
                             "{}",
@@ -1460,9 +1497,87 @@ fn main() -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Ok(s) => exit_code_from_status(s),
-                Err(e) => emit_err(json, &format!("failed to run cachix: {e}"), 1),
+                Err((code, msg)) => emit_err(json, &msg, code),
             }
+        }
+        Commands::Pull { target, force, allow } => {
+            let dest_root = root.clone().unwrap_or_else(|| PathBuf::from("."));
+            let dest = match hub::pull(&target, &dest_root, force) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if !cli.quiet {
+                println!("{} {} from {target}", green("pulled"), dest.display());
+            }
+            if !allow {
+                if !cli.quiet {
+                    println!("not allowed or built; run 'den allow' then 'den build' (or pass --allow)");
+                }
+                return ExitCode::SUCCESS;
+            }
+            if let Err(e) = allow_current_dir(cli.use_default, cli.repo.as_deref()) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
+            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match build_and_link(&merged, Some(&dest_root), Path::new("result")) {
+                Ok(sp) => {
+                    if !cli.quiet {
+                        println!("{} ./result -> {sp}", green("built"));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err((code, msg)) => {
+                    eprintln!("den: {msg}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Commands::Push { target, publish } => {
+            let Some(repo_root) = root.clone() else {
+                eprintln!("den: .den/den.toml not found");
+                return ExitCode::from(1);
+            };
+            if publish {
+                if let Err(e) = ensure_repo_allowed(Some(&repo_root)) {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(3);
+                }
+            }
+            match hub::push(target.as_deref(), &repo_root) {
+                Ok(true) => println!("{} {}", green("pushed"), target.as_deref().unwrap_or("(configured hub)")),
+                Ok(false) => println!("unchanged; nothing to push"),
+                Err(e) => {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            if publish {
+                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("den: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match publish_profile(&merged, Some(&repo_root), None) {
+                    Ok((cache_name, sp)) => println!("{} {sp} -> {cache_name}", green("published")),
+                    Err((code, msg)) => {
+                        eprintln!("den: {msg}");
+                        return ExitCode::from(code);
+                    }
+                }
+            }
+            ExitCode::SUCCESS
         }
         Commands::Default { path } => {
             if let Some(p) = path {
