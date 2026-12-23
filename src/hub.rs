@@ -1,0 +1,347 @@
+//! DenHub: a git repository holding named environments at `<name>/{den.toml,den.lock,den.nix}`.
+//! Remote hubs are cloned into `~/.local/share/den/hubs/<sha256(hub)>`; local hub paths are used in place.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::manifest::{default_config_path, den_dir, load_manifest_strict};
+use crate::shell::stable_hash_hex;
+
+/// Files that make up a DenHub entry and its `.den/` mirror. Nothing else is ever copied.
+pub const ENTRY_FILES: [&str; 3] = ["den.toml", "den.lock", "den.nix"];
+
+pub fn configured_hub() -> Option<String> {
+    let raw = fs::read_to_string(default_config_path()?).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("hub")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_remote(spec: &str) -> bool {
+    ["github:", "https://", "http://", "git@", "ssh://", "file://"]
+        .iter()
+        .any(|p| spec.starts_with(p))
+}
+
+fn expand_home(spec: &str) -> PathBuf {
+    match (spec.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(spec),
+    }
+}
+
+fn remote_url(spec: &str) -> String {
+    match spec.strip_prefix("github:") {
+        Some(repo) => format!("https://github.com/{}.git", repo.trim_end_matches(".git")),
+        None => spec.to_string(),
+    }
+}
+
+fn cache_dir(spec: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME not set")?;
+    Ok(PathBuf::from(home)
+        .join(".local/share/den/hubs")
+        .join(stable_hash_hex(spec.as_bytes())))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Returns the local directory for `spec`. Remote hubs are cloned on first use and
+/// fast-forwarded to `origin/HEAD` only when `update` is set (the cache is read-only otherwise).
+pub fn checkout_hub(spec: &str, update: bool) -> Result<PathBuf, String> {
+    if !is_remote(spec) {
+        let dir = expand_home(spec);
+        if !dir.is_dir() {
+            return Err(format!("hub {} is not a directory", dir.display()));
+        }
+        return Ok(dir);
+    }
+    let dir = cache_dir(spec)?;
+    if !dir.join(".git").exists() {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let status = Command::new("git")
+            .args(["clone", "--quiet", &remote_url(spec)])
+            .arg(&dir)
+            .status()
+            .map_err(|e| format!("failed to run git: {e}"))?;
+        if !status.success() {
+            return Err(format!("git clone of {spec} failed"));
+        }
+        return Ok(dir);
+    }
+    if update {
+        git(&dir, &["fetch", "--quiet", "origin"])?;
+        git(&dir, &["reset", "--quiet", "--hard", "origin/HEAD"])?;
+    }
+    Ok(dir)
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid hub entry name '{name}'"))
+    }
+}
+
+/// Directory holding `den.toml` for entry `name`: `<hub>/<name>/` or `<hub>/<name>/.den/`.
+fn entry_dir(hub_root: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let direct = hub_root.join(name);
+    if direct.join("den.toml").is_file() {
+        return Ok(direct);
+    }
+    let nested = direct.join(".den");
+    if nested.join("den.toml").is_file() {
+        return Ok(nested);
+    }
+    Err(format!("hub entry '{name}' not found in {}", hub_root.display()))
+}
+
+/// Resolves `include = ["hub:<name>"]` against the configured hub cache (no network fetch).
+pub fn resolve_hub_include(name: &str) -> Result<PathBuf, String> {
+    let hub = configured_hub()
+        .ok_or("include 'hub:<name>' needs hub = \"...\" in ~/.config/den/config.toml")?;
+    let root = checkout_hub(&hub, false)?;
+    Ok(entry_dir(&root, name)?.join("den.toml"))
+}
+
+/// Splits `<hub>:<name>` on the last colon. A bare `<name>` uses the configured hub.
+pub fn split_target(target: &str) -> Result<(String, String), String> {
+    if let Some((hub, name)) = target.rsplit_once(':') {
+        if !hub.is_empty() && !name.contains('/') {
+            return Ok((hub.to_string(), name.to_string()));
+        }
+    }
+    let hub = configured_hub()
+        .ok_or("no hub configured: set hub in ~/.config/den/config.toml or pass <hub>:<name>")?;
+    Ok((hub, target.to_string()))
+}
+
+/// Copies `<hub>/<name>/` into `<dest_root>/.den/`. Refuses to overwrite an existing `den.toml`
+/// unless `force`; with `force`, entry files missing from the hub are removed from `.den/`.
+pub fn pull(target: &str, dest_root: &Path, force: bool) -> Result<PathBuf, String> {
+    let (hub, name) = split_target(target)?;
+    let hub_root = checkout_hub(&hub, true)?;
+    let src = entry_dir(&hub_root, &name)?;
+    let dest = den_dir(Some(dest_root));
+    if dest.join("den.toml").exists() && !force {
+        return Err(format!(
+            "{} exists; pass --force to overwrite",
+            dest.join("den.toml").display()
+        ));
+    }
+    fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    for f in ENTRY_FILES {
+        sync_file(&src.join(f), &dest.join(f), force)?;
+    }
+    Ok(dest)
+}
+
+/// Copies `<repo_root>/.den/{den.toml,den.lock,den.nix}` into `<hub>/<name>/`, commits, and pushes.
+/// Returns `false` when the hub already matches (nothing committed).
+pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
+    let src = den_dir(Some(repo_root));
+    if !src.join("den.toml").is_file() {
+        return Err(format!("{} not found", src.join("den.toml").display()));
+    }
+    let (hub, name) = match target {
+        Some(t) => split_target(t)?,
+        None => {
+            let name = load_manifest_strict(&src.join("den.toml"))?
+                .name
+                .ok_or("no name in .den/den.toml; pass <hub>:<name> to den push")?;
+            let hub = configured_hub().ok_or("no hub configured in ~/.config/den/config.toml")?;
+            (hub, name)
+        }
+    };
+    validate_name(&name)?;
+    let hub_root = checkout_hub(&hub, true)?;
+    let dest = hub_root.join(&name);
+    fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+
+    let mut specs = Vec::new();
+    for f in ENTRY_FILES {
+        sync_file(&src.join(f), &dest.join(f), true)?;
+        let rel = format!("{name}/{f}");
+        let tracked = !git(&hub_root, &["ls-files", "--", rel.as_str()])?.trim().is_empty();
+        if dest.join(f).exists() || tracked {
+            specs.push(rel);
+        }
+    }
+    if specs.is_empty() {
+        return Ok(false);
+    }
+    let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+
+    let mut add = vec!["add", "-A", "--"];
+    add.extend(&specs);
+    git(&hub_root, &add)?;
+
+    let mut staged = vec!["diff", "--cached", "--name-only", "--"];
+    staged.extend(&specs);
+    if git(&hub_root, &staged)?.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let message = format!("den push {name}");
+    let mut commit = vec!["commit", "--quiet", "-m", message.as_str(), "--"];
+    commit.extend(&specs);
+    git(&hub_root, &commit)?;
+    git(&hub_root, &["push", "--quiet", "origin", "HEAD"])?;
+    Ok(true)
+}
+
+fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String> {
+    if src.is_file() {
+        fs::copy(src, dst).map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
+    } else if remove_missing && dst.exists() {
+        fs::remove_file(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("den-hub-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn split_target_explicit_hub() {
+        assert_eq!(
+            split_target("github:o/r:rust").unwrap(),
+            ("github:o/r".to_string(), "rust".to_string())
+        );
+        assert_eq!(
+            split_target("/srv/hub:rust").unwrap(),
+            ("/srv/hub".to_string(), "rust".to_string())
+        );
+    }
+
+    #[test]
+    fn names_are_validated() {
+        assert!(validate_name("rust-dev").is_ok());
+        assert!(validate_name("../x").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name(".hidden").is_err());
+        assert!(validate_name("").is_err());
+    }
+
+    #[test]
+    fn github_spec_becomes_https_url() {
+        assert_eq!(remote_url("github:o/r"), "https://github.com/o/r.git");
+        assert_eq!(remote_url("https://x/y.git"), "https://x/y.git");
+    }
+
+    #[test]
+    fn entry_dir_prefers_top_level_then_dot_den() {
+        let hub = scratch("entry");
+        write(&hub.join("top/den.toml"), "");
+        write(&hub.join("nested/.den/den.toml"), "");
+        assert_eq!(entry_dir(&hub, "top").unwrap(), hub.join("top"));
+        assert_eq!(entry_dir(&hub, "nested").unwrap(), hub.join("nested/.den"));
+        assert!(entry_dir(&hub, "missing").is_err());
+    }
+
+    #[test]
+    fn pull_refuses_overwrite_and_copies_only_entry_files() {
+        let hub = scratch("pull-hub");
+        write(&hub.join("rust/den.toml"), "name = \"rust\"\n");
+        write(&hub.join("rust/den.lock"), "lock\n");
+        write(&hub.join("rust/secretspec.toml"), "secret\n");
+        write(&hub.join("rust/build.log"), "log\n");
+        let target = format!("{}:rust", hub.display());
+        let repo = scratch("pull-repo");
+
+        pull(&target, &repo, false).unwrap();
+        let dest = repo.join(".den");
+        assert!(dest.join("den.toml").is_file());
+        assert!(dest.join("den.lock").is_file());
+        assert!(!dest.join("den.nix").exists());
+        assert!(!dest.join("secretspec.toml").exists());
+        assert!(!dest.join("build.log").exists());
+
+        assert!(pull(&target, &repo, false).is_err());
+        write(&hub.join("rust/den.toml"), "name = \"rust\"\npackages = [\"jq\"]\n");
+        pull(&target, &repo, true).unwrap();
+        assert!(fs::read_to_string(dest.join("den.toml")).unwrap().contains("jq"));
+        assert_eq!(fs::read_to_string(dest.join("den.lock")).unwrap(), "lock\n");
+    }
+
+    fn git_plain(dir: &Path, args: &[&str]) {
+        let st = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn push_commits_only_entry_files_and_is_idempotent() {
+        let base = scratch("push");
+        let remote = base.join("remote.git");
+        let hub = base.join("hub");
+        let repo = base.join("repo");
+        let st = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&remote).status().unwrap();
+        assert!(st.success());
+        let st = Command::new("git").args(["clone", "--quiet"]).arg(&remote).arg(&hub).status().unwrap();
+        assert!(st.success());
+        git_plain(&hub, &["config", "user.name", "den-test"]);
+        git_plain(&hub, &["config", "user.email", "den-test@example.invalid"]);
+
+        write(&repo.join(".den/den.toml"), "name = \"rust\"\n");
+        write(&repo.join(".den/den.lock"), "lock\n");
+        write(&repo.join(".den/secretspec.toml"), "secret\n");
+        write(&repo.join(".den/build.log"), "log\n");
+        let target = format!("{}:rust", hub.display());
+
+        assert!(push(Some(&target), &repo).unwrap());
+        let tree = Command::new("git")
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["ls-tree", "-r", "--name-only", "HEAD"])
+            .output()
+            .unwrap();
+        let files = String::from_utf8_lossy(&tree.stdout).into_owned();
+        assert!(files.contains("rust/den.toml"));
+        assert!(files.contains("rust/den.lock"));
+        assert!(!files.contains("secretspec.toml"));
+        assert!(!files.contains("build.log"));
+
+        assert!(!push(Some(&target), &repo).unwrap());
+    }
+}
