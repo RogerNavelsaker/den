@@ -42,6 +42,8 @@ pub struct DenManifest {
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
+    pub envs: BTreeMap<String, String>,
+    #[serde(default)]
     pub packages: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -179,6 +181,7 @@ pub fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
 
 pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     dst.inputs.extend(src.inputs);
+    dst.envs.extend(src.envs);
     dst.packages.extend(src.packages);
     dst.env.extend(src.env);
     dst.scripts.extend(src.scripts);
@@ -222,9 +225,22 @@ pub fn source_label(path: &Path, name: Option<&str>, is_base: bool) -> String {
 
 /// Maps one `include` entry to the manifest file it names.
 /// `hub:<name>` resolves inside the DenHub cache; anything else is relative to `base_dir`.
-fn resolve_include(base_dir: &Path, inc: &str) -> Result<PathBuf, String> {
-    if let Some(name) = inc.strip_prefix("hub:") {
-        return crate::hub::resolve_hub_include(name);
+fn resolve_include(
+    base_dir: &Path,
+    inc: &str,
+    envs: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
+    if inc.starts_with('/') || inc.starts_with('.') || inc.starts_with('~') {
+        let raw = base_dir.join(inc);
+        return Ok(if raw.is_dir() { raw.join(".den/den.toml") } else { raw });
+    }
+    if let Some((alias, name)) = inc.split_once('.').or_else(|| inc.split_once(':')) {
+        if alias == "hub" {
+            return crate::hub::resolve_hub_include(name, None);
+        }
+        if let Some(hub_url) = envs.get(alias) {
+            return crate::hub::resolve_hub_include(name, Some(hub_url));
+        }
     }
     let raw = base_dir.join(inc);
     Ok(if raw.is_dir() { raw.join(".den/den.toml") } else { raw })
@@ -245,7 +261,7 @@ fn load_with_includes(
     let label = source_label(path, m.name.as_deref(), is_base);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     for inc in &m.include {
-        let inc_path = resolve_include(base_dir, inc)?;
+        let inc_path = resolve_include(base_dir, inc, &m.envs)?;
         if inc_path.exists() {
             load_with_includes(&inc_path, merged, visited, layers, false)?;
         } else {
@@ -380,7 +396,7 @@ fn append_allow_bytes(
     if let Ok(m) = load_manifest_strict(manifest) {
         let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
         for inc in &m.include {
-            let inc_path = resolve_include(base_dir, inc)?;
+            let inc_path = resolve_include(base_dir, inc, &m.envs)?;
             buf.extend_from_slice(b"\n--inc--\n");
             append_allow_bytes(&inc_path, buf, visited)?;
         }

@@ -125,9 +125,12 @@ fn entry_dir(hub_root: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// Resolves `include = ["hub:<name>"]` against the configured hub cache (no network fetch).
-pub fn resolve_hub_include(name: &str) -> Result<PathBuf, String> {
-    let hub = configured_hub()
-        .ok_or("include 'hub:<name>' needs hub = \"...\" in ~/.config/den/config.toml")?;
+pub fn resolve_hub_include(name: &str, hub_override: Option<&str>) -> Result<PathBuf, String> {
+    let hub = match hub_override {
+        Some(h) => h.to_string(),
+        None => configured_hub()
+            .ok_or("include 'hub.<name>' needs hub = \"...\" in ~/.config/den/config.toml")?,
+    };
     let root = checkout_hub(&hub, false)?;
     Ok(entry_dir(&root, name)?.join("den.toml"))
 }
