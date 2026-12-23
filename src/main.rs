@@ -789,14 +789,14 @@ fn main() -> ExitCode {
                 for (k, v) in &env_map {
                     println!("set -gx {k} {};", shell_quote(v));
                 }
-                if let Some(ref hook) = merged.on_enter {
+                if let Some(ref hook) = merged.hooks.on_enter {
                     println!("{hook}");
                 }
             } else {
                 for (k, v) in &env_map {
                     println!("export {k}={}", shell_quote(v));
                 }
-                if let Some(ref hook) = merged.on_enter {
+                if let Some(ref hook) = merged.hooks.on_enter {
                     println!("{hook}");
                 }
             }
@@ -994,7 +994,7 @@ fn main() -> ExitCode {
                     println!("unset {k}");
                 }
             }
-            if let Some(ref hook) = merged.on_leave {
+            if let Some(ref hook) = merged.hooks.on_leave {
                 println!("{hook}");
             }
             ExitCode::SUCCESS
