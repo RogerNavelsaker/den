@@ -350,6 +350,18 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
         "packages_hash".to_string(),
         crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes()),
     );
+    for (alias, url) in &merged.envs {
+        if let Ok(hub_dir) = crate::hub::checkout_hub(url, false) {
+            if let Ok(out) = Command::new("git").args(["-C", &hub_dir.to_string_lossy(), "rev-parse", "HEAD"]).output() {
+                if out.status.success() {
+                    locked.insert(
+                        format!("hub:{alias}"),
+                        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    );
+                }
+            }
+        }
+    }
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
     let lock_path = base_dir.join("den.lock");
     let tmp_path = base_dir.join("den.lock.tmp");
@@ -385,6 +397,7 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
             && k != "mvs_solve"
             && k != "packages_hash"
             && !k.starts_with("url:")
+            && !k.starts_with("hub:")
             && !merged.inputs.contains_key(k)
         {
             issues.push(format!("stale:{k}"));

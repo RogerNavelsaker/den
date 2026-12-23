@@ -648,6 +648,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                return emit_err(json, &e, 3);
+            }
             let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -680,6 +683,12 @@ fn main() -> ExitCode {
                 println!("  Packages ({}):", merged.packages.len());
                 for p in &merged.packages {
                     println!("    • {p}");
+                }
+                if !merged.env.is_empty() {
+                    println!("  Env ({}):", merged.env.len());
+                    for (k, v) in &merged.env {
+                        println!("    • {k}={v}");
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -1269,11 +1278,15 @@ fn main() -> ExitCode {
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
-            let lock_ok = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
-                .ok()
-                .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
-                .map(|issues| issues.is_empty())
-                .unwrap_or(false);
+            let lock_ok = if ensure_repo_allowed(root.as_deref()).is_ok() {
+                merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
+                    .ok()
+                    .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
+                    .map(|issues| issues.is_empty())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let build_log_errors = fs::metadata(den_dir(root.as_deref()).join("build.log"))
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
