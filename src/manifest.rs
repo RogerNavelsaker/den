@@ -32,6 +32,15 @@ pub struct DenCache {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DenHooks {
+    #[serde(default)]
+    pub on_enter: Option<String>,
+    #[serde(default)]
+    pub on_leave: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DenManifest {
     #[serde(default)]
     pub name: Option<String>,
@@ -56,9 +65,7 @@ pub struct DenManifest {
     #[serde(default)]
     pub cache: DenCache,
     #[serde(default)]
-    pub on_enter: Option<String>,
-    #[serde(default)]
-    pub on_leave: Option<String>,
+    pub hooks: DenHooks,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -198,11 +205,11 @@ pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     if src.options.allow_insecure {
         dst.options.allow_insecure = true;
     }
-    if src.on_enter.is_some() {
-        dst.on_enter = src.on_enter;
+    if src.hooks.on_enter.is_some() {
+        dst.hooks.on_enter = src.hooks.on_enter;
     }
-    if src.on_leave.is_some() {
-        dst.on_leave = src.on_leave;
+    if src.hooks.on_leave.is_some() {
+        dst.hooks.on_leave = src.hooks.on_leave;
     }
 }
 
