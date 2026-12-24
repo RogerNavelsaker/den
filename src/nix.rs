@@ -354,7 +354,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
         let hub_dir = crate::hub::checkout_hub(url, true)
             .map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
         let rev = hub_head(&hub_dir).map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
-        locked.insert(format!("hub:{alias}"), rev);
+        locked.insert(format!("env:{alias}"), rev);
         locked.insert(format!("env_url:{alias}"), url.clone());
     }
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
@@ -406,7 +406,7 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
     }
     for k in locked.keys() {
-        if let Some(alias) = k.strip_prefix("hub:").or_else(|| k.strip_prefix("env_url:")) {
+        if let Some(alias) = k.strip_prefix("env:").or_else(|| k.strip_prefix("env_url:")) {
             if !merged.envs.contains_key(alias) {
                 issues.push(format!("stale:{k}"));
             }
@@ -436,12 +436,12 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
             Some(_) => {}
             None => issues.push(format!("missing:env_url:{alias}")),
         }
-        match locked.get(&format!("hub:{alias}")) {
-            None => issues.push(format!("missing:hub:{alias}")),
+        match locked.get(&format!("env:{alias}")) {
+            None => issues.push(format!("missing:env:{alias}")),
             Some(locked_rev) => match crate::hub::checkout_hub(url, false).and_then(|d| hub_head(&d)) {
                 Ok(head) if &head == locked_rev => {}
-                Ok(_) => issues.push(format!("drift:hub:{alias}")),
-                Err(_) => issues.push(format!("unavailable:hub:{alias}")),
+                Ok(_) => issues.push(format!("drift:env-rev:{alias}")),
+                Err(_) => issues.push(format!("unavailable:env:{alias}")),
             },
         }
     }
@@ -646,7 +646,7 @@ mod lock_tests {
     fn lock_entries(head: &str, url: &str, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
         let mut m: BTreeMap<String, String> = [
             ("nixpkgs", "{}"),
-            ("hub:site", head),
+            ("env:site", head),
             ("env_url:site", url),
         ]
         .into_iter()
@@ -658,7 +658,7 @@ mod lock_tests {
     }
 
     #[test]
-    fn check_lock_clean_hub_lock_has_no_issues() {
+    fn check_lock_clean_env_lock_has_no_issues() {
         let (base, merged, head, url) = fixture("clean");
         let root = base.join("repo");
         write_lock(&root, lock_entries(&head, &url, &[]));
@@ -668,13 +668,13 @@ mod lock_tests {
     }
 
     #[test]
-    fn check_lock_catches_hub_rev_mismatch() {
+    fn check_lock_catches_env_rev_mismatch() {
         let (base, merged, _head, url) = fixture("rev-mismatch");
         let root = base.join("repo");
         let stale_rev = "0".repeat(40);
         write_lock(&root, lock_entries(&stale_rev, &url, &[]));
         let issues = check_lock(&merged, Some(&root)).unwrap();
-        assert!(issues.contains(&"drift:hub:site".to_string()), "{issues:?}");
+        assert!(issues.contains(&"drift:env-rev:site".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -701,15 +701,15 @@ mod lock_tests {
     }
 
     #[test]
-    fn check_lock_flags_orphaned_hub_keys_as_stale() {
+    fn check_lock_flags_orphaned_env_keys_as_stale() {
         let (base, merged, head, url) = fixture("orphan");
         let root = base.join("repo");
         write_lock(
             &root,
-            lock_entries(&head, &url, &[("hub:gone", &head), ("env_url:gone", "/old/hub")]),
+            lock_entries(&head, &url, &[("env:gone", &head), ("env_url:gone", "/old/hub")]),
         );
         let issues = check_lock(&merged, Some(&root)).unwrap();
-        assert!(issues.contains(&"stale:hub:gone".to_string()), "{issues:?}");
+        assert!(issues.contains(&"stale:env:gone".to_string()), "{issues:?}");
         assert!(issues.contains(&"stale:env_url:gone".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }

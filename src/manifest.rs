@@ -232,7 +232,7 @@ pub fn source_label(path: &Path, name: Option<&str>, is_base: bool) -> String {
 }
 
 /// Maps one `include` entry to the manifest file it names.
-/// `hub:<name>` resolves inside the DenHub cache; anything else is relative to `base_dir`.
+/// `<env-alias>.<name>` (alias declared in `[envs]`) resolves inside that hub's cache; anything else is relative to `base_dir`.
 fn resolve_include(
     base_dir: &Path,
     inc: &str,
@@ -242,10 +242,7 @@ fn resolve_include(
         let raw = base_dir.join(inc);
         return Ok(if raw.is_dir() { raw.join(".den/den.toml") } else { raw });
     }
-    if let Some((alias, name)) = inc.split_once('.').or_else(|| inc.split_once(':')) {
-        if alias == "hub" {
-            return crate::hub::resolve_hub_include(name, None);
-        }
+    if let Some((alias, name)) = inc.split_once('.') {
         if let Some(hub_url) = envs.get(alias) {
             return crate::hub::resolve_hub_include(name, Some(hub_url));
         }
@@ -1011,5 +1008,21 @@ mod trust_tests {
         write(&manifest, "packages = [\"nx.hello\"]\n");
         refresh_allow_after_cli_edit(&manifest, false).unwrap();
         assert!(!is_manifest_allowed(&manifest, TrustScope::Core).unwrap());
+    }
+
+    #[test]
+    fn include_resolves_only_env_alias_dot_syntax() {
+        let fx = Fixture::new("include-syntax");
+        let hub = fx.base.join("hub");
+        write(&hub.join("shared/.den/den.toml"), "packages = []\n");
+        fs::create_dir_all(hub.join(".git")).unwrap();
+        let base = fx.base.join("work/proj/.den");
+        let mut envs = BTreeMap::new();
+        envs.insert("site".to_string(), hub.display().to_string());
+        let resolved = resolve_include(&base, "site.shared", &envs).unwrap();
+        assert!(resolved.ends_with("shared/.den/den.toml") && resolved.starts_with(&hub), "{}", resolved.display());
+        // Colon and bare `hub` prefixes are not special; they are plain relative paths.
+        assert_eq!(resolve_include(&base, "hub:shared", &envs).unwrap(), base.join("hub:shared"));
+        assert_eq!(resolve_include(&base, "hub.shared", &envs).unwrap(), base.join("hub.shared"));
     }
 }
