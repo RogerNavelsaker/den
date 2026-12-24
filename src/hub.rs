@@ -124,7 +124,8 @@ fn entry_dir(hub_root: &Path, name: &str) -> Result<PathBuf, String> {
     Err(format!("hub entry '{name}' not found in {}", hub_root.display()))
 }
 
-/// Resolves `include = ["hub:<name>"]` against the configured hub cache (no network fetch).
+/// Resolves `include = ["<env-alias>.<name>"]` against the hub checkout for that `[envs]` URL (no network fetch).
+/// `hub_override` is the `[envs]` URL; `None` uses the configured default hub.
 pub fn resolve_hub_include(name: &str, hub_override: Option<&str>) -> Result<PathBuf, String> {
     let hub = match hub_override {
         Some(h) => h.to_string(),
