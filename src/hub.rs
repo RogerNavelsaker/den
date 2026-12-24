@@ -110,30 +110,57 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
+fn is_symlink(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn is_plain_file(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
+}
+
 /// Directory holding `den.toml` for entry `name`: `<hub>/<name>/` or `<hub>/<name>/.den/`.
+/// Symlinked entries, `.den` dirs, and `den.toml` files are rejected so a hub cannot point outside itself.
 fn entry_dir(hub_root: &Path, name: &str) -> Result<PathBuf, String> {
     validate_name(name)?;
     let direct = hub_root.join(name);
-    if direct.join("den.toml").is_file() {
+    if is_symlink(&direct) {
+        return Err(format!("refusing symlink hub entry '{name}' in {}", hub_root.display()));
+    }
+    if is_plain_file(&direct.join("den.toml")) {
         return Ok(direct);
     }
     let nested = direct.join(".den");
-    if nested.join("den.toml").is_file() {
+    if is_symlink(&nested) {
+        return Err(format!("refusing symlink .den in hub entry '{name}'"));
+    }
+    if is_plain_file(&nested.join("den.toml")) {
         return Ok(nested);
     }
     Err(format!("hub entry '{name}' not found in {}", hub_root.display()))
 }
 
-/// Resolves `include = ["<env-alias>.<name>"]` against the hub checkout for that `[envs]` URL (no network fetch).
-/// `hub_override` is the `[envs]` URL; `None` uses the configured default hub.
-pub fn resolve_hub_include(name: &str, hub_override: Option<&str>) -> Result<PathBuf, String> {
-    let hub = match hub_override {
-        Some(h) => h.to_string(),
-        None => configured_hub()
-            .ok_or("include 'hub.<name>' needs hub = \"...\" in ~/.config/den/config.toml")?,
+/// Local checkout of a hub without cloning or fetching: local dirs always, remote hubs only once cached.
+pub fn cached_hub_dir(spec: &str) -> Option<PathBuf> {
+    if !is_remote(spec) {
+        let dir = expand_home(spec);
+        return dir.is_dir().then_some(dir);
+    }
+    let dir = cache_dir(spec).ok()?;
+    dir.join(".git").exists().then_some(dir)
+}
+
+/// Resolves `include = ["<env-alias>.<name>"]` against the hub for that `[envs]` URL.
+/// With `fetch`, the hub is cloned if missing. Without it, an uncached remote hub yields `Ok(None)`.
+pub fn resolve_hub_include(name: &str, hub_url: &str, fetch: bool) -> Result<Option<PathBuf>, String> {
+    let root = if fetch {
+        checkout_hub(hub_url, false)?
+    } else {
+        match cached_hub_dir(hub_url) {
+            Some(root) => root,
+            None => return Ok(None),
+        }
     };
-    let root = checkout_hub(&hub, false)?;
-    Ok(entry_dir(&root, name)?.join("den.toml"))
+    Ok(Some(entry_dir(&root, name)?.join("den.toml")))
 }
 
 /// Splits `<hub>:<name>` on the last colon. A bare `<name>` uses the configured hub.
@@ -357,5 +384,26 @@ mod tests {
         assert!(!files.contains("build.log"));
 
         assert!(!push(Some(&target), &repo).unwrap());
+    }
+
+    #[test]
+    fn entry_dir_rejects_symlinks() {
+        let root = scratch("entry-symlink");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/den.toml"), "packages = []\n").unwrap();
+        assert_eq!(entry_dir(&root, "real").unwrap(), root.join("real"));
+
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+        assert!(entry_dir(&root, "linked").is_err(), "symlinked entry dir accepted");
+
+        fs::create_dir_all(root.join("filelink")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/den.toml"), root.join("filelink/den.toml")).unwrap();
+        assert!(entry_dir(&root, "filelink").is_err(), "symlinked den.toml accepted");
+
+        fs::create_dir_all(root.join("dotlink")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("dotlink/.den")).unwrap();
+        assert!(entry_dir(&root, "dotlink").is_err(), "symlinked .den accepted");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
