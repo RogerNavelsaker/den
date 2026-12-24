@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::manifest::{
     DenManifest, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
-    ensure_repo_allowed, merged_manifest_strict, remove_input_preserving_comments,
+    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict, record_allow, TrustScope, remove_input_preserving_comments,
     remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
@@ -327,6 +327,20 @@ fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Whether `p` was trusted for activation and execution before a CLI-mediated edit.
+/// Requires the Exec scope so a pending justfile or process-compose change is never blessed by an unrelated edit.
+fn was_trusted(p: &Path) -> bool {
+    is_manifest_allowed(p, TrustScope::Exec).unwrap_or(false)
+}
+
+/// Re-record trust after a CLI edit, only if the repo was trusted before it. Never auto-allows.
+fn refresh_allow(p: &Path, was_trusted: bool) -> Result<(), String> {
+    if was_trusted {
+        record_allow(p)?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
@@ -449,7 +463,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Reload => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -550,7 +564,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Shell => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -623,6 +637,7 @@ fn main() -> ExitCode {
                 eprintln!("error: no target den.toml");
                 return ExitCode::from(1);
             };
+            let trusted = was_trusted(&p);
             let editor = env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
             let status = Command::new("sh")
                 .arg("-c")
@@ -631,6 +646,13 @@ fn main() -> ExitCode {
                 .arg(&p)
                 .status();
             match status {
+                Ok(s) if s.success() => match refresh_allow(&p, trusted) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                },
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -653,9 +675,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                return emit_err(json, &e, 3);
-            }
             let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -705,7 +724,7 @@ fn main() -> ExitCode {
             json,
             async_build,
         } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, !if_allowed) {
                 if !if_allowed {
                     eprintln!("den: {e}");
                 }
@@ -851,8 +870,12 @@ fn main() -> ExitCode {
             let Some(p) = target_path else {
                 return emit_err(json, "no target den.toml", 1);
             };
+            let trusted = was_trusted(&p);
             match add_package_preserving_comments(&p, &package) {
                 Ok(added) => {
+                    if let Err(e) = refresh_allow(&p, trusted) {
+                        return emit_err(json, &e, 1);
+                    }
                     if json {
                         println!(
                             "{}",
@@ -876,8 +899,13 @@ fn main() -> ExitCode {
                 eprintln!("error: no target den.toml");
                 return ExitCode::from(1);
             };
+            let trusted = was_trusted(&p);
             match remove_package_preserving_comments(&p, &package) {
                 Ok(removed) => {
+                    if let Err(e) = refresh_allow(&p, trusted) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
                     if json {
                         println!(
                             "{}",
@@ -903,7 +931,12 @@ fn main() -> ExitCode {
                     eprintln!("error: no target den.toml");
                     return ExitCode::from(1);
                 };
+                let trusted = was_trusted(&p);
                 if let Err(e) = add_input_preserving_comments(&p, &alias, &url) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = refresh_allow(&p, trusted) {
                     eprintln!("error: {e}");
                     return ExitCode::from(1);
                 }
@@ -915,8 +948,13 @@ fn main() -> ExitCode {
                     eprintln!("error: no target den.toml");
                     return ExitCode::from(1);
                 };
+                let trusted = was_trusted(&p);
                 match remove_input_preserving_comments(&p, &alias) {
                     Ok(true) => {
+                        if let Err(e) = refresh_allow(&p, trusted) {
+                            eprintln!("error: {e}");
+                            return ExitCode::from(1);
+                        }
                         println!("{} input {alias} from {}", green("removed"), p.display());
                         ExitCode::SUCCESS
                     }
@@ -931,7 +969,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::Update => {
-                if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                     eprintln!("den: {e}");
                     return ExitCode::from(3);
                 }
@@ -989,10 +1027,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Deactivate { fish } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
-            }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1017,7 +1051,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Exec { ref cmd } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1062,8 +1096,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Lock { check, json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                return emit_err(json, &e, 3);
+            if !check {
+                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                    return emit_err(json, &e, 3);
+                }
             }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
@@ -1106,10 +1142,6 @@ fn main() -> ExitCode {
             }
         }
         Commands::Logs { service, build, follow } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
-            }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             if build {
                 let log_path = den_dir(root.as_deref()).join("build.log");
@@ -1152,7 +1184,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Run { ref name, ref args } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1191,7 +1223,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Up => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1228,9 +1260,6 @@ fn main() -> ExitCode {
             }
         }
         Commands::Ps { json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                return emit_err(json, &e, 3);
-            }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
@@ -1244,10 +1273,6 @@ fn main() -> ExitCode {
             }
         }
         Commands::Down => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
-            }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
@@ -1283,7 +1308,7 @@ fn main() -> ExitCode {
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
-            let lock_ok = if ensure_repo_allowed(root.as_deref()).is_ok() {
+            let lock_ok = if ensure_repo_allowed(root.as_deref(), TrustScope::Core, false).is_ok() {
                 merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
                     .ok()
                     .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
@@ -1333,7 +1358,7 @@ fn main() -> ExitCode {
             if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Commands::Services { args } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1371,7 +1396,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Secrets { args } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1411,7 +1436,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Tasks { args } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1449,7 +1474,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Export { format } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1487,7 +1512,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Build { out, json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
@@ -1510,7 +1535,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Publish { cache, json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
@@ -1533,7 +1558,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Containerize { tag, load, json } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref()) {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
@@ -1620,7 +1645,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
             if publish {
-                if let Err(e) = ensure_repo_allowed(Some(&repo_root)) {
+                if let Err(e) = ensure_repo_allowed(Some(&repo_root), TrustScope::Core, false) {
                     eprintln!("den: {e}");
                     return ExitCode::from(3);
                 }
