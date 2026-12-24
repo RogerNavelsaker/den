@@ -353,7 +353,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
     for (alias, url) in &merged.envs {
         let hub_dir = crate::hub::checkout_hub(url, true)
             .map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
-        let rev = hub_head(&hub_dir).map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
+        let rev = hub_rev(&hub_dir).map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
         locked.insert(format!("env:{alias}"), rev);
         locked.insert(format!("env_url:{alias}"), url.clone());
     }
@@ -364,6 +364,25 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
     fs::write(&tmp_path, lock_toml).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
     fs::rename(&tmp_path, &lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     Ok((lock_path, locked.len()))
+}
+
+/// Revision recorded for a hub checkout: git HEAD, or the marker `local` for a plain local directory.
+fn hub_rev(hub_dir: &Path) -> Result<String, String> {
+    if hub_dir.join(".git").exists() {
+        hub_head(hub_dir)
+    } else {
+        Ok(LOCAL_HUB_REV.to_string())
+    }
+}
+
+const LOCAL_HUB_REV: &str = "local";
+
+fn env_checkout(url: &str, fetch: bool) -> Result<std::path::PathBuf, String> {
+    if fetch {
+        crate::hub::checkout_hub(url, false)
+    } else {
+        crate::hub::cached_hub_dir(url).ok_or_else(|| format!("hub {url} is not cached"))
+    }
 }
 
 /// `git rev-parse HEAD` of a hub checkout.
@@ -384,7 +403,9 @@ fn hub_head(hub_dir: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<String>, String> {
+/// Verifies den.lock against the manifest. `fetch` allows cloning an uncached remote hub to check its rev;
+/// without it an uncached hub is reported as `unavailable:env:<alias>` and nothing is cloned.
+pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Result<Vec<String>, String> {
     let lock_path = den_dir(root).join("den.lock");
     if !lock_path.exists() {
         return Err(format!("{} not found; run 'den lock'", lock_path.display()));
@@ -438,7 +459,7 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
         match locked.get(&format!("env:{alias}")) {
             None => issues.push(format!("missing:env:{alias}")),
-            Some(locked_rev) => match crate::hub::checkout_hub(url, false).and_then(|d| hub_head(&d)) {
+            Some(locked_rev) => match env_checkout(url, fetch).and_then(|d| hub_rev(&d)) {
                 Ok(head) if &head == locked_rev => {}
                 Ok(_) => issues.push(format!("drift:env-rev:{alias}")),
                 Err(_) => issues.push(format!("unavailable:env:{alias}")),
@@ -662,7 +683,7 @@ mod lock_tests {
         let (base, merged, head, url) = fixture("clean");
         let root = base.join("repo");
         write_lock(&root, lock_entries(&head, &url, &[]));
-        let issues = check_lock(&merged, Some(&root)).unwrap();
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
         assert!(issues.is_empty(), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -673,7 +694,7 @@ mod lock_tests {
         let root = base.join("repo");
         let stale_rev = "0".repeat(40);
         write_lock(&root, lock_entries(&stale_rev, &url, &[]));
-        let issues = check_lock(&merged, Some(&root)).unwrap();
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
         assert!(issues.contains(&"drift:env-rev:site".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -683,7 +704,7 @@ mod lock_tests {
         let (base, merged, head, _url) = fixture("url-drift");
         let root = base.join("repo");
         write_lock(&root, lock_entries(&head, "/some/other/hub", &[]));
-        let issues = check_lock(&merged, Some(&root)).unwrap();
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
         assert!(issues.contains(&"drift:env:site".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -695,7 +716,7 @@ mod lock_tests {
         let mut entries = lock_entries(&head, &url, &[]);
         entries.remove("env_url:site");
         write_lock(&root, entries);
-        let issues = check_lock(&merged, Some(&root)).unwrap();
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
         assert!(issues.contains(&"missing:env_url:site".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -708,10 +729,58 @@ mod lock_tests {
             &root,
             lock_entries(&head, &url, &[("env:gone", &head), ("env_url:gone", "/old/hub")]),
         );
-        let issues = check_lock(&merged, Some(&root)).unwrap();
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
         assert!(issues.contains(&"stale:env:gone".to_string()), "{issues:?}");
         assert!(issues.contains(&"stale:env_url:gone".to_string()), "{issues:?}");
         let _ = fs::remove_dir_all(&base);
     }
-}
 
+    #[test]
+    fn check_lock_accepts_local_non_git_hub() {
+        let base = std::env::temp_dir().join(format!("den-lock-unit-local-hub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        fs::create_dir_all(hub.join("shared/.den")).unwrap();
+        fs::write(hub.join("shared/.den/den.toml"), "packages = []\n").unwrap();
+        let url = hub.display().to_string();
+        let mut merged = DenManifest::default();
+        merged.envs.insert("site".to_string(), url.clone());
+        let root = base.join("repo");
+        write_lock(&root, lock_entries(LOCAL_HUB_REV, &url, &[]));
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        // The url drift check still applies to local hubs.
+        write_lock(&root, lock_entries(LOCAL_HUB_REV, "/elsewhere", &[]));
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
+        assert!(issues.contains(&"drift:env:site".to_string()), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_lock_without_fetch_does_not_clone_uncached_remote_hub() {
+        let base = std::env::temp_dir().join(format!("den-lock-unit-nofetch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let old_home = std::env::var_os("HOME");
+        let _env = crate::manifest::trust_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized with other HOME-mutating tests by ENV_LOCK.
+        unsafe { std::env::set_var("HOME", &home) };
+        let url = "file:///nonexistent/den-test-hub.git".to_string();
+        let mut merged = DenManifest::default();
+        merged.envs.insert("site".to_string(), url.clone());
+        let root = base.join("repo");
+        write_lock(&root, lock_entries("abc1234", &url, &[]));
+        let issues = check_lock(&merged, Some(&root), false).unwrap();
+        assert!(issues.contains(&"unavailable:env:site".to_string()), "{issues:?}");
+        assert!(!home.join(".local").exists(), "uncached hub was cloned without fetch");
+        // SAFETY: still holding ENV_LOCK.
+        unsafe {
+            match old_home {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}

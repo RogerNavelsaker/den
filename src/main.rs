@@ -17,7 +17,8 @@ use serde_json::json;
 use crate::manifest::{
     DenManifest, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
-    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write, TrustScope,
+    ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
+    revoke_allow, TrustScope,
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
@@ -327,10 +328,24 @@ fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Whether `p` was trusted for activation and execution before a CLI-mediated edit.
-/// Requires the Exec scope so a pending justfile or process-compose change is never blessed by an unrelated edit.
+/// Whether `p` was Core-trusted before a CLI-mediated edit. Core only, so a pending justfile or
+/// process-compose change does not block refreshing Core trust; Exec-scope hashes are carried over unchanged.
 fn was_trusted(p: &Path) -> bool {
-    is_manifest_allowed(p, TrustScope::Exec).unwrap_or(false)
+    is_manifest_allowed(p, TrustScope::Core).unwrap_or(false)
+}
+
+/// Loads the merged manifest. An untrusted repo uses the no-fetch loader, so uncached env hubs are never cloned.
+fn load_merged(cli: &Cli, trusted: bool) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+    if trusted {
+        merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
+    } else {
+        merged_manifest_no_fetch(cli.use_default, cli.no_default, cli.repo.as_deref())
+    }
+}
+
+/// Whether the Core gate passes for `root`; the same check the gated commands use.
+fn core_gate_passes(root: Option<&Path>) -> bool {
+    ensure_repo_allowed(root, TrustScope::Core, false).is_ok()
 }
 
 /// Whether `root`'s manifest passes the Core gate. Read before den rewrites `den.lock`.
@@ -357,14 +372,15 @@ fn main() -> ExitCode {
     let target_path = target_manifest_path(cli.use_default, cli.repo.as_deref());
 
     if cli.locked {
-        let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+        let trusted = core_gate_passes(root.as_deref());
+        let (_, merged) = match load_merged(&cli, trusted) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("den: --locked failed: {e}");
                 return ExitCode::from(1);
             }
         };
-        match check_lock(&merged, root.as_deref()) {
+        match check_lock(&merged, root.as_deref(), trusted) {
             Ok(issues) if issues.is_empty() => {}
             Ok(issues) => {
                 eprintln!("den: --locked failed: {}", issues.join(", "));
@@ -437,26 +453,9 @@ fn main() -> ExitCode {
                 eprintln!("error: no target den.toml");
                 return ExitCode::from(1);
             };
-            let Some(allow_file) = allow_file_path() else {
-                eprintln!("error: HOME not set");
+            if let Err(e) = revoke_allow(&manifest) {
+                eprintln!("error: {e}");
                 return ExitCode::from(1);
-            };
-            let key = manifest.display().to_string();
-            let prefix = format!("{key}\t");
-            if let Ok(existing) = fs::read_to_string(&allow_file) {
-                let updated: Vec<&str> = existing
-                    .lines()
-                    .filter(|l| *l != key && !l.starts_with(&prefix))
-                    .collect();
-                let body = if updated.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}\n", updated.join("\n"))
-                };
-                if let Err(e) = fs::write(&allow_file, body) {
-                    eprintln!("error writing {}: {e}", allow_file.display());
-                    return ExitCode::from(1);
-                }
             }
             let envrc = manifest.parent().and_then(|d| d.parent()).map(|r| r.join(".envrc"));
             if let Some(ref e) = envrc {
@@ -682,7 +681,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
-            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (sources, merged) = match load_merged(&cli, core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1039,7 +1038,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Deactivate { fish } => {
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged) = match load_merged(&cli, core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1123,12 +1122,13 @@ fn main() -> ExitCode {
                     return emit_err(json, &e, 3);
                 }
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let trusted = core_gate_passes(root.as_deref());
+            let (_, merged) = match load_merged(&cli, trusted) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
             if check {
-                return match check_lock(&merged, root.as_deref()) {
+                return match check_lock(&merged, root.as_deref(), trusted) {
                     Ok(missing) if missing.is_empty() => {
                         if json {
                             println!("{}", json!({ "schema_version": 1, "ok": true, "missing": [] }));
@@ -1341,7 +1341,7 @@ fn main() -> ExitCode {
             let lock_ok = if ensure_repo_allowed(root.as_deref(), TrustScope::Core, false).is_ok() {
                 merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
                     .ok()
-                    .and_then(|(_, m)| check_lock(&m, root.as_deref()).ok())
+                    .and_then(|(_, m)| check_lock(&m, root.as_deref(), true).ok())
                     .map(|issues| issues.is_empty())
                     .unwrap_or(false)
             } else {
