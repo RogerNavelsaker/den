@@ -91,13 +91,56 @@ fn activation_is_gated_when_disallowed() {
 }
 
 #[test]
-fn den_lock_and_envrc_do_not_invalidate_allow() {
+fn den_lock_tamper_gates_but_envrc_does_not() {
     let sb = Sandbox::new("lock-envrc");
     sb.allow();
-    sb.write_repo(".den/den.lock", "version = 1\n");
     sb.write_repo(".envrc", "use den\n");
     let out = sb.den(&["run", "anything"]);
     assert!(!gated(&out), "{}", stderr(&out));
+    sb.write_repo(".den/den.lock", "version = 1\n");
+    let out = sb.den(&["run", "anything"]);
+    assert!(gated(&out) && stderr(&out).contains("den.lock"), "{}", stderr(&out));
+}
+
+#[test]
+fn den_lock_refreshes_trust_when_previously_allowed() {
+    let sb = Sandbox::new("lock-refresh");
+    sb.allow();
+    // Empty PATH hides nix so `den lock` writes den.lock without a network registry lookup.
+    let no_bin = sb.base.join("no-bin");
+    fs::create_dir_all(&no_bin).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_den"))
+        .arg("lock")
+        .current_dir(sb.repo())
+        .env("HOME", sb.home())
+        .env("PATH", &no_bin)
+        .env_remove("DEN_DEFAULT_MANIFEST")
+        .output()
+        .expect("failed to run den lock");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.repo().join(".den/den.lock").exists());
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = sb.den(&["run", "anything"]);
+    assert!(!gated(&out), "{}", stderr(&out));
+}
+
+#[test]
+fn den_lock_is_gated_when_not_allowed() {
+    let sb = Sandbox::new("lock-gated");
+    let out = sb.den(&["lock"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(gated(&out), "{}", stderr(&out));
+    assert!(!sb.repo().join(".den/den.lock").exists());
+}
+
+#[test]
+fn show_and_search_are_gated_when_not_allowed() {
+    let sb = Sandbox::new("show-search");
+    for args in [&["show", "nx.hello"][..], &["search", "nx.hello"]] {
+        let out = sb.den(args);
+        assert_eq!(out.status.code(), Some(3), "den {args:?}: {}", stderr(&out));
+        assert!(gated(&out), "den {args:?}: {}", stderr(&out));
+    }
 }
 
 #[test]
@@ -199,12 +242,13 @@ fn down_is_blocked_when_exec_untrusted() {
 }
 
 #[test]
-fn secretspec_change_gates_secrets_but_not_core_commands() {
+fn secretspec_change_gates_exec_and_secrets() {
     let sb = Sandbox::new("secretspec-scope");
     sb.allow();
     sb.write_repo(".den/secretspec.toml", "[project]\nname = \"x\"\n");
     let out = sb.den(&["exec", "--", "true"]);
-    assert!(!gated(&out), "Core command gated by secretspec.toml: {}", stderr(&out));
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(gated(&out) && stderr(&out).contains("secretspec.toml"), "{}", stderr(&out));
     let out = sb.den(&["secrets", "list"]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert!(gated(&out) && stderr(&out).contains("secretspec.toml"), "{}", stderr(&out));
