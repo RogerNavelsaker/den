@@ -285,10 +285,9 @@ fn has_git_dir(dir: &Path) -> bool {
     })
 }
 
-#[test]
-fn untrusted_read_only_commands_do_not_clone_env_hubs() {
-    let sb = Sandbox::new("no-clone");
-    // A real git hub, reachable over file://, so a clone would succeed if attempted.
+/// Writes a repo whose `[envs]` hub is a real git repo over file://, so a clone would succeed if attempted.
+/// The manifest includes from that hub, which forces an env-hub resolution on every load.
+fn write_repo_with_remote_env(sb: &Sandbox) {
     let remote = sb.base.join("remote");
     fs::create_dir_all(remote.join("shared/.den")).unwrap();
     fs::write(remote.join("shared/.den/den.toml"), "packages = []\n").unwrap();
@@ -305,6 +304,12 @@ fn untrusted_read_only_commands_do_not_clone_env_hubs() {
         ".den/den.toml",
         &format!("packages = []\ninclude = [\"site.shared\"]\n\n[envs]\nsite = \"{url}\"\n"),
     );
+}
+
+#[test]
+fn untrusted_read_only_commands_do_not_clone_env_hubs() {
+    let sb = Sandbox::new("no-clone");
+    write_repo_with_remote_env(&sb);
     assert!(sb.den(&["status"]).status.success());
     assert!(sb.den(&["deactivate"]).status.success());
     let _ = sb.den(&["lock", "--check"]);
@@ -324,5 +329,13 @@ fn den_add_refreshes_core_trust_when_justfile_pending() {
     // Only the pending justfile is listed: Core was refreshed, and the Exec change is still untrusted.
     assert!(err.contains("(added: ") && err.contains("justfile)"), "{err}");
     assert!(!err.contains("modified: ") && !err.contains("removed: "), "{err}");
+}
+
+#[test]
+fn untrusted_input_list_does_not_clone_env_hubs() {
+    let sb = Sandbox::new("input-list-no-clone");
+    write_repo_with_remote_env(&sb);
+    let _ = sb.den(&["input", "list"]);
+    assert!(!has_git_dir(&sb.home()), "untrusted den input list cloned an env hub");
 }
 

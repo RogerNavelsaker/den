@@ -335,11 +335,16 @@ fn was_trusted(p: &Path) -> bool {
 }
 
 /// Loads the merged manifest. An untrusted repo uses the no-fetch loader, so uncached env hubs are never cloned.
-fn load_merged(cli: &Cli, trusted: bool) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+fn load_merged(
+    use_default: bool,
+    no_default: bool,
+    repo: Option<&Path>,
+    trusted: bool,
+) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
     if trusted {
-        merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
+        merged_manifest_strict(use_default, no_default, repo)
     } else {
-        merged_manifest_no_fetch(cli.use_default, cli.no_default, cli.repo.as_deref())
+        merged_manifest_no_fetch(use_default, no_default, repo)
     }
 }
 
@@ -373,7 +378,7 @@ fn main() -> ExitCode {
 
     if cli.locked {
         let trusted = core_gate_passes(root.as_deref());
-        let (_, merged) = match load_merged(&cli, trusted) {
+        let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("den: --locked failed: {e}");
@@ -681,7 +686,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
-            let (sources, merged) = match load_merged(&cli, core_gate_passes(root.as_deref())) {
+            let (sources, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1003,7 +1008,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::List { json } => {
-                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                     Ok(v) => v,
                     Err(e) => return emit_err(json, &e, 1),
                 };
@@ -1038,7 +1043,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Deactivate { fish } => {
-            let (_, merged) = match load_merged(&cli, core_gate_passes(root.as_deref())) {
+            let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1123,7 +1128,7 @@ fn main() -> ExitCode {
                 }
             }
             let trusted = core_gate_passes(root.as_deref());
-            let (_, merged) = match load_merged(&cli, trusted) {
+            let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
