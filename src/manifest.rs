@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -389,53 +390,140 @@ pub fn build_env(
     out
 }
 
-fn append_allow_bytes(
-    manifest: &Path,
-    buf: &mut Vec<u8>,
-    visited: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    let canon = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
-    if !visited.insert(canon) {
-        return Ok(());
+/// Which trust boundary a check covers.
+/// `Core`: den.toml (+ includes), `.den/den.nix`, `.den/secretspec.toml`; gates evaluation and activation.
+/// `Exec`: `Core` plus `justfile` / `process-compose.yaml`; gates code execution via run, up, services, tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustScope {
+    Core,
+    Exec,
+}
+
+/// `trust_policy` in `~/.config/den/config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustPolicy {
+    /// Fail closed until `den allow` (default).
+    Strict,
+    /// Like `Strict`, but prompt `[y/N]` on interactive TTY commands and allow on yes.
+    Prompt,
+    /// Skip all trust checks, including `activate --if-allowed`.
+    Disabled,
+}
+
+pub fn trust_policy() -> Result<TrustPolicy, String> {
+    let Some(cfg) = default_config_path() else {
+        return Ok(TrustPolicy::Strict);
+    };
+    let Ok(raw) = fs::read_to_string(&cfg) else {
+        return Ok(TrustPolicy::Strict);
+    };
+    let val: toml::Value = toml::from_str(&raw).map_err(|e| format!("{}: {e}", cfg.display()))?;
+    match val.get("trust_policy").and_then(|v| v.as_str()) {
+        None | Some("strict") => Ok(TrustPolicy::Strict),
+        Some("prompt") => Ok(TrustPolicy::Prompt),
+        Some("disabled") => Ok(TrustPolicy::Disabled),
+        Some(other) => Err(format!(
+            "{}: unknown trust_policy '{other}' (expected strict, prompt, or disabled)",
+            cfg.display()
+        )),
     }
-    let bytes = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    buf.extend_from_slice(&bytes);
-    if let Ok(m) = load_manifest_strict(manifest) {
-        let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
-        for inc in &m.include {
-            let inc_path = resolve_include(base_dir, inc, &m.envs)?;
-            buf.extend_from_slice(b"\n--inc--\n");
-            append_allow_bytes(&inc_path, buf, visited)?;
+}
+
+struct AllowPart {
+    scope: TrustScope,
+    label: String,
+    bytes: Vec<u8>,
+}
+
+/// One line of `~/.config/den/allowed`: `path\tcore\texec\tfile=hash...`.
+/// Legacy lines (`path\thash`) parse with an empty `exec` and no per-file hashes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AllowRecord {
+    path: String,
+    core: String,
+    exec: String,
+    files: BTreeMap<String, String>,
+}
+
+impl AllowRecord {
+    fn format(&self) -> String {
+        let mut line = format!("{}\t{}\t{}", self.path, self.core, self.exec);
+        for (k, v) in &self.files {
+            line.push_str(&format!("\t{k}={v}"));
         }
-        let den_nix = base_dir.join("den.nix");
-        if den_nix.exists() {
-            let b = fs::read(&den_nix).map_err(|e| format!("{}: {e}", den_nix.display()))?;
-            buf.extend_from_slice(b"\n--nix--\n");
-            buf.extend_from_slice(&b);
-        }
-        let den_lock = base_dir.join("den.lock");
-        if den_lock.exists() {
-            let b = fs::read(&den_lock).map_err(|e| format!("{}: {e}", den_lock.display()))?;
-            buf.extend_from_slice(b"\n--lock--\n");
-            buf.extend_from_slice(&b);
-        }
-        for rel in ["justfile", "process-compose.yaml", "secretspec.toml"] {
-            let p = base_dir.join(rel);
-            if p.exists() {
-                let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                buf.extend_from_slice(b"\n--den-extra--\n");
-                buf.extend_from_slice(&b);
+        line
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split('\t');
+        let path = fields.next()?.to_string();
+        let core = fields.next()?.to_string();
+        let mut rec = AllowRecord { path, core, ..Default::default() };
+        for field in fields {
+            match field.rsplit_once('=') {
+                Some((k, v)) => {
+                    rec.files.insert(k.to_string(), v.to_string());
+                }
+                None if rec.exec.is_empty() => rec.exec = field.to_string(),
+                None => {}
             }
         }
+        Some(rec)
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn read_part(path: &Path, scope: TrustScope, parts: &mut Vec<AllowPart>) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parts.push(AllowPart { scope, label: path.display().to_string(), bytes });
+    Ok(())
+}
+
+fn append_allow_parts(
+    manifest: &Path,
+    parts: &mut Vec<AllowPart>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    if !visited.insert(canonical(manifest)) {
+        return Ok(());
+    }
+    read_part(manifest, TrustScope::Core, parts)?;
+    let is_global_default = default_manifest_path().is_some_and(|d| canonical(&d) == canonical(manifest));
+    let Ok(m) = load_manifest_strict(manifest) else {
+        return Ok(());
+    };
+    let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    for inc in &m.include {
+        let inc_path = resolve_include(base_dir, inc, &m.envs)?;
+        append_allow_parts(&inc_path, parts, visited)?;
+    }
+    for (rel, scope) in [
+        ("den.nix", TrustScope::Core),
+        ("secretspec.toml", TrustScope::Core),
+        ("justfile", TrustScope::Exec),
+        ("process-compose.yaml", TrustScope::Exec),
+    ] {
+        let p = base_dir.join(rel);
+        if p.exists() {
+            read_part(&p, scope, parts)?;
+        }
+    }
+    // Repo-root siblings belong to the repo, not to the global default manifest in $HOME.
+    if !is_global_default {
         if let Some(repo_root) = base_dir.parent() {
-            for name in ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml", ".envrc"] {
-                let path = repo_root.join(name);
-                if path.exists() {
-                    let b = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    buf.extend_from_slice(b"\n--repo-file--\n");
-                    buf.extend_from_slice(name.as_bytes());
-                    buf.extend_from_slice(b"\n");
-                    buf.extend_from_slice(&b);
+            for (name, scope) in [
+                ("justfile", TrustScope::Exec),
+                ("Justfile", TrustScope::Exec),
+                ("process-compose.yaml", TrustScope::Exec),
+                ("process-compose.yml", TrustScope::Exec),
+                ("secretspec.toml", TrustScope::Core),
+            ] {
+                let p = repo_root.join(name);
+                if p.exists() {
+                    read_part(&p, scope, parts)?;
                 }
             }
         }
@@ -443,21 +531,99 @@ fn append_allow_bytes(
     Ok(())
 }
 
-pub fn manifest_allow_entry(manifest: &Path) -> Result<String, String> {
+fn digest_parts(parts: &[AllowPart], scope: TrustScope) -> String {
     let mut buf = Vec::new();
-    let mut visited = BTreeSet::new();
-    if let Some(def) = default_manifest_path() {
-        if def.exists() && def != manifest {
-            append_allow_bytes(&def, &mut buf, &mut visited)?;
-            buf.extend_from_slice(b"\n--repo--\n");
-        }
+    for p in parts.iter().filter(|p| p.scope == scope) {
+        buf.extend_from_slice(format!("{}\0{}\0", p.label, p.bytes.len()).as_bytes());
+        buf.extend_from_slice(&p.bytes);
     }
-    append_allow_bytes(manifest, &mut buf, &mut visited)?;
-    let hash = stable_hash_hex(&buf);
-    Ok(format!("{}\t{hash}", manifest.display()))
+    stable_hash_hex(&buf)
 }
 
-pub fn ensure_repo_allowed(root: Option<&Path>) -> Result<(), String> {
+fn build_allow_record(manifest: &Path) -> Result<AllowRecord, String> {
+    // Labels are canonical so the same repo digests identically via any symlink or relative path.
+    let manifest = canonical(manifest);
+    let mut parts = Vec::new();
+    let mut visited = BTreeSet::new();
+    if let Some(def) = default_manifest_path() {
+        if def.exists() && canonical(&def) != manifest {
+            append_allow_parts(&canonical(&def), &mut parts, &mut visited)?;
+        }
+    }
+    append_allow_parts(&manifest, &mut parts, &mut visited)?;
+    let files = parts
+        .iter()
+        .map(|p| (p.label.clone(), stable_hash_hex(&p.bytes)))
+        .collect();
+    Ok(AllowRecord {
+        path: manifest.display().to_string(),
+        core: digest_parts(&parts, TrustScope::Core),
+        exec: digest_parts(&parts, TrustScope::Exec),
+        files,
+    })
+}
+
+/// Returns `None` when `manifest` is allowed for `scope`, else a human-readable reason
+/// naming the files that changed since the last `den allow`.
+pub fn trust_problem(manifest: &Path, scope: TrustScope) -> Result<Option<String>, String> {
+    let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    let content = fs::read_to_string(&allow_file).unwrap_or_default();
+    let canon = canonical(manifest);
+    let Some(stored) = content
+        .lines()
+        .filter_map(AllowRecord::parse)
+        .find(|r| canonical(Path::new(&r.path)) == canon)
+    else {
+        return Ok(Some(format!("{} is not allowed", manifest.display())));
+    };
+    let current = build_allow_record(manifest)?;
+    let ok = stored.core == current.core
+        && (scope == TrustScope::Core || stored.exec == current.exec);
+    if ok {
+        return Ok(None);
+    }
+    if stored.exec.is_empty() {
+        return Ok(Some(format!(
+            "{} changed; its allow entry predates per-file tracking",
+            manifest.display()
+        )));
+    }
+    let mut modified = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for (k, v) in &current.files {
+        match stored.files.get(k) {
+            None => added.push(k.as_str()),
+            Some(old) if old != v => modified.push(k.as_str()),
+            Some(_) => {}
+        }
+    }
+    for k in stored.files.keys() {
+        if !current.files.contains_key(k) {
+            removed.push(k.as_str());
+        }
+    }
+    let mut details = Vec::new();
+    if !modified.is_empty() {
+        details.push(format!("modified: {}", modified.join(", ")));
+    }
+    if !added.is_empty() {
+        details.push(format!("added: {}", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        details.push(format!("removed: {}", removed.join(", ")));
+    }
+    let detail = if details.is_empty() { String::new() } else { format!(" ({})", details.join("; ")) };
+    Ok(Some(format!("{} changed since last 'den allow'{detail}", manifest.display())))
+}
+
+pub fn is_manifest_allowed(manifest: &Path, scope: TrustScope) -> Result<bool, String> {
+    Ok(trust_problem(manifest, scope)?.is_none())
+}
+
+/// Gate a command on trust. `may_prompt` is true only for interactive, non-`--if-allowed` commands;
+/// it has effect only under `trust_policy = "prompt"` on a TTY.
+pub fn ensure_repo_allowed(root: Option<&Path>, scope: TrustScope, may_prompt: bool) -> Result<(), String> {
     let Some(r) = root else {
         return Ok(());
     };
@@ -465,14 +631,48 @@ pub fn ensure_repo_allowed(root: Option<&Path>) -> Result<(), String> {
     if !manifest.exists() {
         return Ok(());
     }
-    if is_manifest_allowed(&manifest)? {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} is not allowed or changed; run 'den allow' to trust",
-            manifest.display()
-        ))
+    let policy = trust_policy()?;
+    if policy == TrustPolicy::Disabled {
+        return Ok(());
     }
+    let Some(problem) = trust_problem(&manifest, scope)? else {
+        return Ok(());
+    };
+    if may_prompt && policy == TrustPolicy::Prompt && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        eprint!("den: {problem}. Allow and continue? [y/N] ");
+        io::stderr().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+        if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+            record_allow(&manifest)?;
+            return Ok(());
+        }
+        return Err(format!("{} is not allowed; run 'den allow' to trust", manifest.display()));
+    }
+    Err(format!("{problem}; run 'den allow' to trust"))
+}
+
+/// Record the current digest of `manifest` as trusted, replacing any previous entry.
+pub fn record_allow(manifest: &Path) -> Result<PathBuf, String> {
+    if !manifest.exists() {
+        return Err(format!("{} not found", manifest.display()));
+    }
+    let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    if let Some(parent) = allow_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let record = build_allow_record(manifest)?;
+    let canon = canonical(manifest);
+    let existing = fs::read_to_string(&allow_file).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter(|l| AllowRecord::parse(l).is_none_or(|r| canonical(Path::new(&r.path)) != canon))
+        .map(|s| s.to_string())
+        .collect();
+    lines.push(record.format());
+    fs::write(&allow_file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    Ok(manifest.to_path_buf())
 }
 
 pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
@@ -482,32 +682,7 @@ pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathB
     if !manifest.exists() {
         return Err(format!("{} not found", manifest.display()));
     }
-    let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
-    if let Some(parent) = allow_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let entry = manifest_allow_entry(&manifest)?;
-    let prefix = format!("{}\t", manifest.display());
-    let manifest_str = manifest.display().to_string();
-    let existing = fs::read_to_string(&allow_file).unwrap_or_default();
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|l| !l.is_empty() && *l != manifest_str && !l.starts_with(&prefix))
-        .map(|s| s.to_string())
-        .collect();
-    lines.push(entry);
-    fs::write(&allow_file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
-    Ok(manifest)
-}
-
-pub fn is_manifest_allowed(manifest: &Path) -> Result<bool, String> {
-    let allow_file = match allow_file_path() {
-        Some(p) => p,
-        None => return Ok(false),
-    };
-    let content = fs::read_to_string(&allow_file).unwrap_or_default();
-    let expected = manifest_allow_entry(manifest)?;
-    Ok(content.lines().any(|l| l == expected))
+    record_allow(&manifest)
 }
 
 pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<bool, String> {
@@ -580,4 +755,165 @@ pub fn remove_input_preserving_comments(path: &Path, alias: &str) -> Result<bool
         fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // HOME and DEN_DEFAULT_MANIFEST are process-global, so these tests run one at a time.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Fixture {
+        base: PathBuf,
+        old_home: Option<std::ffi::OsString>,
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let base = env::temp_dir().join(format!("den-trust-unit-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("home")).unwrap();
+            let old_home = env::var_os("HOME");
+            // SAFETY: serialized by ENV_LOCK; no other test reads or writes these variables concurrently.
+            unsafe {
+                env::set_var("HOME", base.join("home"));
+                env::remove_var("DEN_DEFAULT_MANIFEST");
+            }
+            Fixture { base, old_home, _guard: guard }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.base.join("home")
+        }
+
+        fn repo(&self, name: &str) -> PathBuf {
+            let root = self.base.join("work").join(name);
+            write(&root.join(".den/den.toml"), "packages = []\n");
+            root
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+            // SAFETY: still holding ENV_LOCK.
+            unsafe {
+                match &self.old_home {
+                    Some(h) => env::set_var("HOME", h),
+                    None => env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn set_policy(fx: &Fixture, policy: &str) {
+        write(&fx.home().join(".config/den/config.toml"), &format!("trust_policy = \"{policy}\"\n"));
+    }
+
+    #[test]
+    fn den_lock_and_envrc_edits_keep_trust() {
+        let fx = Fixture::new("lock-envrc");
+        let root = fx.repo("proj");
+        record_allow(&root.join(".den/den.toml")).unwrap();
+        write(&root.join(".den/den.lock"), "version = 1\n");
+        write(&root.join(".envrc"), "use den\n");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Exec, false).is_ok());
+    }
+
+    #[test]
+    fn justfile_edit_blocks_exec_scope_only() {
+        let fx = Fixture::new("justfile-scope");
+        let root = fx.repo("proj");
+        write(&root.join(".den/justfile"), "build:\n\ttrue\n");
+        record_allow(&root.join(".den/den.toml")).unwrap();
+        write(&root.join(".den/justfile"), "build:\n\tcurl evil\n");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
+        let err = ensure_repo_allowed(Some(&root), TrustScope::Exec, false).unwrap_err();
+        assert!(err.contains("modified: ") && err.contains("justfile"), "{err}");
+    }
+
+    #[test]
+    fn global_default_does_not_hash_home_siblings() {
+        let fx = Fixture::new("home-siblings");
+        let def = fx.home().join(".den/den.toml");
+        write(&def, "packages = []\n");
+        record_allow(&def).unwrap();
+        write(&fx.home().join(".envrc"), "export A=1\n");
+        write(&fx.home().join("justfile"), "x:\n\ttrue\n");
+        write(&fx.home().join("process-compose.yaml"), "version: '0.5'\n");
+        assert!(trust_problem(&def, TrustScope::Exec).unwrap().is_none());
+    }
+
+    #[test]
+    fn changed_files_are_reported_by_name() {
+        let fx = Fixture::new("changed-report");
+        let root = fx.repo("proj");
+        let manifest = root.join(".den/den.toml");
+        record_allow(&manifest).unwrap();
+        write(&manifest, "packages = [\"nx.hello\"]\n");
+        write(&root.join(".den/secretspec.toml"), "[project]\n");
+        let problem = trust_problem(&manifest, TrustScope::Core).unwrap().unwrap();
+        assert!(problem.contains("modified: ") && problem.contains("den.toml"), "{problem}");
+        assert!(problem.contains("added: ") && problem.contains("secretspec.toml"), "{problem}");
+        record_allow(&manifest).unwrap();
+        fs::remove_file(root.join(".den/secretspec.toml")).unwrap();
+        let problem = trust_problem(&manifest, TrustScope::Core).unwrap().unwrap();
+        assert!(problem.contains("removed: ") && problem.contains("secretspec.toml"), "{problem}");
+    }
+
+    #[test]
+    fn legacy_single_hash_entry_is_reported_not_trusted() {
+        let fx = Fixture::new("legacy");
+        let root = fx.repo("proj");
+        let manifest = root.join(".den/den.toml");
+        write(&fx.home().join(".config/den/allowed"), &format!("{}\tdeadbeef\n", canonical(&manifest).display()));
+        let problem = trust_problem(&manifest, TrustScope::Core).unwrap().unwrap();
+        assert!(problem.contains("predates per-file tracking"), "{problem}");
+    }
+
+    #[test]
+    fn symlinked_paths_share_one_record() {
+        let fx = Fixture::new("canonical");
+        let root = fx.repo("proj");
+        let link = fx.base.join("work/link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        record_allow(&link.join(".den/den.toml")).unwrap();
+        record_allow(&root.join(".den/den.toml")).unwrap();
+        let content = fs::read_to_string(fx.home().join(".config/den/allowed")).unwrap();
+        let entries: Vec<&str> = content.lines().filter(|l| l.contains("den.toml")).collect();
+        assert_eq!(entries.len(), 1, "{content}");
+        assert!(trust_problem(&link.join(".den/den.toml"), TrustScope::Exec).unwrap().is_none());
+    }
+
+    #[test]
+    fn trust_policy_disabled_skips_gate_and_strict_fails_closed() {
+        let fx = Fixture::new("policy");
+        let root = fx.repo("proj");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_err());
+        set_policy(&fx, "disabled");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Exec, false).is_ok());
+        set_policy(&fx, "strict");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_err());
+        set_policy(&fx, "bogus");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_err());
+    }
+
+    #[test]
+    fn prompt_policy_fails_closed_without_tty() {
+        let fx = Fixture::new("prompt");
+        let root = fx.repo("proj");
+        set_policy(&fx, "prompt");
+        // Tests never run on a TTY, so the prompt is skipped and the gate fails closed.
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, true).is_err());
+    }
 }
