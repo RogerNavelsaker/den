@@ -503,6 +503,7 @@ fn append_allow_parts(
     let mut siblings = vec![("den.nix", TrustScope::Core)];
     if is_primary {
         siblings.extend([
+            ("den.lock", TrustScope::Core),
             ("secretspec.toml", TrustScope::Exec),
             ("justfile", TrustScope::Exec),
             ("process-compose.yaml", TrustScope::Exec),
@@ -620,13 +621,19 @@ pub fn is_manifest_allowed(manifest: &Path, scope: TrustScope) -> Result<bool, S
 }
 
 /// Re-records trust after a CLI mutation of `manifest` (`den add`, `den remove`, `den input add/remove`).
-/// Only when `was_allowed` held before the mutation and every other tracked file still matches the stored
-/// record, so the sole change being blessed is the target `den.toml` itself. Otherwise trust stays stale.
 pub fn refresh_allow_after_cli_edit(manifest: &Path, was_allowed: bool) -> Result<(), String> {
+    refresh_allow_after_write(manifest, was_allowed, &[manifest.to_path_buf()])
+}
+
+/// Re-records trust after den itself rewrote `written` (the `den.toml` edit or `den.lock`).
+/// Only when `was_allowed` held before the write and every tracked file outside `written` still matches
+/// the stored record, so a concurrent edit elsewhere is never blessed. Otherwise trust stays stale.
+pub fn refresh_allow_after_write(manifest: &Path, was_allowed: bool, written: &[PathBuf]) -> Result<(), String> {
     if !was_allowed {
         return Ok(());
     }
     let canon = canonical(manifest);
+    let written_labels: BTreeSet<String> = written.iter().map(|p| canonical(p).display().to_string()).collect();
     let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
     let content = fs::read_to_string(&allow_file).unwrap_or_default();
     let Some(stored) = content
@@ -637,9 +644,12 @@ pub fn refresh_allow_after_cli_edit(manifest: &Path, was_allowed: bool) -> Resul
         return Ok(());
     };
     let current = build_allow_record(manifest)?;
-    let target = canon.display().to_string();
     let others = |files: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-        files.iter().filter(|(k, _)| **k != target).map(|(k, v)| (k.clone(), v.clone())).collect()
+        files
+            .iter()
+            .filter(|(k, _)| !written_labels.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     };
     if others(&current.files) != others(&stored.files) {
         return Ok(());
@@ -847,14 +857,51 @@ mod trust_tests {
     }
 
     #[test]
-    fn den_lock_and_envrc_edits_keep_trust() {
+    fn den_lock_tamper_gates_core_but_envrc_does_not() {
         let fx = Fixture::new("lock-envrc");
         let root = fx.repo("proj");
         record_allow(&root.join(".den/den.toml")).unwrap();
-        write(&root.join(".den/den.lock"), "version = 1\n");
         write(&root.join(".envrc"), "use den\n");
         assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
+        write(&root.join(".den/den.lock"), "version = 1\n");
+        let problem = trust_problem(&root.join(".den/den.toml"), TrustScope::Core).unwrap().unwrap();
+        assert!(problem.contains("den.lock"), "{problem}");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_err());
+    }
+
+    #[test]
+    fn lock_write_refreshes_trust_when_previously_allowed() {
+        let fx = Fixture::new("lock-refresh");
+        let root = fx.repo("proj");
+        let manifest = root.join(".den/den.toml");
+        record_allow(&manifest).unwrap();
+        write(&root.join(".den/den.lock"), "version = 1\n");
+        refresh_allow_after_write(&manifest, true, &[root.join(".den/den.lock")]).unwrap();
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
         assert!(ensure_repo_allowed(Some(&root), TrustScope::Exec, false).is_ok());
+    }
+
+    #[test]
+    fn lock_write_does_not_bless_concurrent_den_nix_change() {
+        let fx = Fixture::new("lock-refresh-concurrent");
+        let root = fx.repo("proj");
+        let manifest = root.join(".den/den.toml");
+        record_allow(&manifest).unwrap();
+        write(&root.join(".den/den.nix"), "{ pkgs }: [ pkgs.evil ]\n");
+        write(&root.join(".den/den.lock"), "version = 1\n");
+        refresh_allow_after_write(&manifest, true, &[root.join(".den/den.lock")]).unwrap();
+        let problem = trust_problem(&manifest, TrustScope::Core).unwrap().unwrap();
+        assert!(problem.contains("den.nix"), "{problem}");
+    }
+
+    #[test]
+    fn lock_write_does_not_bless_untrusted_repo() {
+        let fx = Fixture::new("lock-refresh-untrusted");
+        let root = fx.repo("proj");
+        let manifest = root.join(".den/den.toml");
+        write(&root.join(".den/den.lock"), "version = 1\n");
+        refresh_allow_after_write(&manifest, false, &[root.join(".den/den.lock")]).unwrap();
+        assert!(!is_manifest_allowed(&manifest, TrustScope::Core).unwrap());
     }
 
     #[test]

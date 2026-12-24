@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::manifest::{
     DenManifest, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
-    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict, refresh_allow_after_cli_edit, TrustScope,
+    ensure_repo_allowed, is_manifest_allowed, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write, TrustScope,
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
@@ -333,6 +333,19 @@ fn was_trusted(p: &Path) -> bool {
     is_manifest_allowed(p, TrustScope::Exec).unwrap_or(false)
 }
 
+/// Whether `root`'s manifest passes the Core gate. Read before den rewrites `den.lock`.
+fn core_trusted(root: Option<&Path>) -> bool {
+    root.is_some_and(|r| is_manifest_allowed(&r.join(".den/den.toml"), TrustScope::Core).unwrap_or(false))
+}
+
+/// Re-records trust after `den lock` or `den input update` wrote `lock_path`, only if Core trust held before.
+fn refresh_allow_after_lock(root: Option<&Path>, was_trusted: bool, lock_path: &Path) -> Result<(), String> {
+    match root {
+        Some(r) => refresh_allow_after_write(&r.join(".den/den.toml"), was_trusted, &[lock_path.to_path_buf()]),
+        None => Ok(()),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
@@ -508,6 +521,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Show { package, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             let attr = if let Some((alias, name)) = crate::nix::split_pkg_ref(&package) {
                 if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
@@ -586,6 +603,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Search { query, json } => {
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                eprintln!("den: {e}");
+                return ExitCode::from(3);
+            }
             if let Some((alias, q)) = crate::nix::split_pkg_ref(&query) {
                 if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
@@ -966,8 +987,13 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
+                let trusted = core_trusted(root.as_deref());
                 match lock_inputs(&merged, root.as_deref()) {
                     Ok((lock_path, count)) => {
+                        if let Err(e) = refresh_allow_after_lock(root.as_deref(), trusted, &lock_path) {
+                            eprintln!("den: {e}");
+                            return ExitCode::from(1);
+                        }
                         println!("{} {} ({count} inputs)", green("updated"), lock_path.display());
                         ExitCode::SUCCESS
                     }
@@ -1041,7 +1067,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Exec { ref cmd } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
+            // `secretspec` runs on .den/secretspec.toml when present, so that file needs Exec trust.
+            let scope = if den_dir(root.as_deref()).join("secretspec.toml").exists() {
+                TrustScope::Exec
+            } else {
+                TrustScope::Core
+            };
+            if let Err(e) = ensure_repo_allowed(root.as_deref(), scope, true) {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
@@ -1116,8 +1148,12 @@ fn main() -> ExitCode {
                     Err(e) => emit_err(json, &e, 1),
                 };
             }
+            let trusted = core_trusted(root.as_deref());
             match lock_inputs(&merged, root.as_deref()) {
                 Ok((lock_path, count)) => {
+                    if let Err(e) = refresh_allow_after_lock(root.as_deref(), trusted, &lock_path) {
+                        return emit_err(json, &e, 1);
+                    }
                     if json {
                         println!(
                             "{}",
