@@ -351,16 +351,11 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
         crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes()),
     );
     for (alias, url) in &merged.envs {
-        if let Ok(hub_dir) = crate::hub::checkout_hub(url, false) {
-            if let Ok(out) = Command::new("git").args(["-C", &hub_dir.to_string_lossy(), "rev-parse", "HEAD"]).output() {
-                if out.status.success() {
-                    locked.insert(
-                        format!("hub:{alias}"),
-                        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                    );
-                }
-            }
-        }
+        let hub_dir = crate::hub::checkout_hub(url, true)
+            .map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
+        let rev = hub_head(&hub_dir).map_err(|e| format!("lock failed for hub '{alias}' ({url}): {e}"))?;
+        locked.insert(format!("hub:{alias}"), rev);
+        locked.insert(format!("env_url:{alias}"), url.clone());
     }
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
     let lock_path = base_dir.join("den.lock");
@@ -369,6 +364,24 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
     fs::write(&tmp_path, lock_toml).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
     fs::rename(&tmp_path, &lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     Ok((lock_path, locked.len()))
+}
+
+/// `git rev-parse HEAD` of a hub checkout.
+fn hub_head(hub_dir: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(hub_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed to run git in {}: {e}", hub_dir.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} is not a git checkout: {}",
+            hub_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<String>, String> {
@@ -393,11 +406,16 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
     }
     for k in locked.keys() {
+        if let Some(alias) = k.strip_prefix("hub:").or_else(|| k.strip_prefix("env_url:")) {
+            if !merged.envs.contains_key(alias) {
+                issues.push(format!("stale:{k}"));
+            }
+            continue;
+        }
         if k != "nixpkgs"
             && k != "mvs_solve"
             && k != "packages_hash"
             && !k.starts_with("url:")
-            && !k.starts_with("hub:")
             && !merged.inputs.contains_key(k)
         {
             issues.push(format!("stale:{k}"));
@@ -412,9 +430,19 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>) -> Result<Vec<Strin
         }
         None => issues.push("missing:packages_hash".to_string()),
     }
-    for alias in merged.envs.keys() {
-        if !locked.contains_key(&format!("hub:{alias}")) {
-            issues.push(format!("missing:hub:{alias}"));
+    for (alias, url) in &merged.envs {
+        match locked.get(&format!("env_url:{alias}")) {
+            Some(locked_url) if locked_url != url => issues.push(format!("drift:env:{alias}")),
+            Some(_) => {}
+            None => issues.push(format!("missing:env_url:{alias}")),
+        }
+        match locked.get(&format!("hub:{alias}")) {
+            None => issues.push(format!("missing:hub:{alias}")),
+            Some(locked_rev) => match crate::hub::checkout_hub(url, false).and_then(|d| hub_head(&d)) {
+                Ok(head) if &head == locked_rev => {}
+                Ok(_) => issues.push(format!("drift:hub:{alias}")),
+                Err(_) => issues.push(format!("unavailable:hub:{alias}")),
+            },
         }
     }
     if !locked.contains_key("nixpkgs") {
@@ -578,3 +606,112 @@ mod container_tests {
         assert!(!expr.contains("DEN_HOST"));
     }
 }
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// Creates a git-backed hub under `base` and returns `(hub_dir, HEAD rev)`.
+    fn make_hub(base: &Path) -> (std::path::PathBuf, String) {
+        let hub = base.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["-c", "user.name=den-test", "-c", "user.email=den-test@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let st = Command::new("git").arg("-C").arg(&hub).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+        let head = hub_head(&hub).unwrap();
+        (hub, head)
+    }
+
+    fn write_lock(root: &Path, entries: BTreeMap<String, String>) {
+        fs::create_dir_all(root.join(".den")).unwrap();
+        fs::write(root.join(".den/den.lock"), toml::to_string_pretty(&entries).unwrap()).unwrap();
+    }
+
+    /// Fixture: one `[envs]` alias `site` pointing at a git hub, and a lock that matches it.
+    fn fixture(name: &str) -> (std::path::PathBuf, DenManifest, String, String) {
+        let base = std::env::temp_dir().join(format!("den-lock-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (hub, head) = make_hub(&base);
+        let hub_url = hub.display().to_string();
+        let mut merged = DenManifest::default();
+        merged.envs.insert("site".to_string(), hub_url.clone());
+        (base, merged, head, hub_url)
+    }
+
+    /// A lock matching `head`/`url`, with `extra` keys merged in (overriding on collision).
+    fn lock_entries(head: &str, url: &str, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut m: BTreeMap<String, String> = [
+            ("nixpkgs", "{}"),
+            ("hub:site", head),
+            ("env_url:site", url),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        m.insert("packages_hash".to_string(), crate::shell::stable_hash_hex(b""));
+        m.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        m
+    }
+
+    #[test]
+    fn check_lock_clean_hub_lock_has_no_issues() {
+        let (base, merged, head, url) = fixture("clean");
+        let root = base.join("repo");
+        write_lock(&root, lock_entries(&head, &url, &[]));
+        let issues = check_lock(&merged, Some(&root)).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_lock_catches_hub_rev_mismatch() {
+        let (base, merged, _head, url) = fixture("rev-mismatch");
+        let root = base.join("repo");
+        let stale_rev = "0".repeat(40);
+        write_lock(&root, lock_entries(&stale_rev, &url, &[]));
+        let issues = check_lock(&merged, Some(&root)).unwrap();
+        assert!(issues.contains(&"drift:hub:site".to_string()), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_lock_catches_env_url_drift() {
+        let (base, merged, head, _url) = fixture("url-drift");
+        let root = base.join("repo");
+        write_lock(&root, lock_entries(&head, "/some/other/hub", &[]));
+        let issues = check_lock(&merged, Some(&root)).unwrap();
+        assert!(issues.contains(&"drift:env:site".to_string()), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_lock_flags_missing_env_url_from_older_lock() {
+        let (base, merged, head, url) = fixture("missing-env-url");
+        let root = base.join("repo");
+        let mut entries = lock_entries(&head, &url, &[]);
+        entries.remove("env_url:site");
+        write_lock(&root, entries);
+        let issues = check_lock(&merged, Some(&root)).unwrap();
+        assert!(issues.contains(&"missing:env_url:site".to_string()), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_lock_flags_orphaned_hub_keys_as_stale() {
+        let (base, merged, head, url) = fixture("orphan");
+        let root = base.join("repo");
+        write_lock(
+            &root,
+            lock_entries(&head, &url, &[("hub:gone", &head), ("env_url:gone", "/old/hub")]),
+        );
+        let issues = check_lock(&merged, Some(&root)).unwrap();
+        assert!(issues.contains(&"stale:hub:gone".to_string()), "{issues:?}");
+        assert!(issues.contains(&"stale:env_url:gone".to_string()), "{issues:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
