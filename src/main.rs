@@ -15,7 +15,7 @@ use clap_complete_nushell::Nushell;
 use serde_json::json;
 
 use crate::manifest::{
-    DenManifest, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
+    DenManifest, MergedManifest, Provenance, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
     ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
     revoke_allow, TrustScope,
@@ -60,7 +60,9 @@ struct Cli {
     /// Suppress interactive status messages.
     #[arg(short = 'q', long = "quiet", global = true)]
     quiet: bool,
-    /// Require .den/den.lock to exist and be up to date.
+    /// Fail unless .den/den.lock exists and matches the manifest: flake input revisions, the nixpkgs
+    /// revision, the packages_hash declaration digest, and [envs] hub URLs and revisions. It does not
+    /// pin a per-system closure graph. Run 'den lock' to refresh the file.
     #[arg(long = "locked", global = true)]
     locked: bool,
     #[command(subcommand)]
@@ -161,7 +163,9 @@ enum Commands {
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Pin flake inputs to .den/den.lock.
+    /// Pin .den/den.lock: flake input revisions, the nixpkgs revision, the packages_hash declaration
+    /// digest, and [envs] hub URLs and revisions. It does not pin a per-system closure graph.
+    /// With --check, verify the lock without rewriting it.
     Lock {
         #[arg(long)]
         check: bool,
@@ -191,7 +195,8 @@ enum Commands {
     },
     /// Stop background [services].
     Down,
-    /// Check nix, direnv, and .den/den.toml health.
+    /// Check nix, direnv, and the tools your config uses (mvs, process-compose, just, secretspec),
+    /// plus .den/den.toml and den.lock. Each failing check prints a remediation hint.
     Doctor {
         #[arg(long)]
         json: bool,
@@ -340,12 +345,54 @@ fn load_merged(
     no_default: bool,
     repo: Option<&Path>,
     trusted: bool,
-) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+) -> Result<MergedManifest, String> {
     if trusted {
         merged_manifest_strict(use_default, no_default, repo)
     } else {
         merged_manifest_no_fetch(use_default, no_default, repo)
     }
+}
+
+/// One `den doctor` row. Unconfigured optional checks are informational and never count as failures.
+struct DoctorCheck {
+    name: &'static str,
+    required: bool,
+    configured: bool,
+    ok: bool,
+    note: String,
+    hint: Option<String>,
+}
+
+impl DoctorCheck {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "name": self.name,
+            "required": self.required,
+            "configured": self.configured,
+            "ok": self.ok,
+            "status": doctor_status(self),
+            "note": self.note,
+            "hint": self.hint,
+        })
+    }
+}
+
+fn doctor_status(c: &DoctorCheck) -> &'static str {
+    match (c.configured, c.ok, c.required) {
+        (false, _, _) => "not configured",
+        (true, true, _) => "ok",
+        (true, false, true) => "missing (required)",
+        (true, false, false) => "missing",
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+/// Origin label (`default`, `include:<spec>`, `repo`) of the layer that set `key` in `section`.
+fn provenance_origin<'a>(prov: &'a Provenance, section: &str, key: &str) -> &'a str {
+    prov.sources.get(section).and_then(|m| m.get(key)).map(String::as_str).unwrap_or("?")
 }
 
 /// Whether the Core gate passes for `root`; the same check the gated commands use.
@@ -378,7 +425,7 @@ fn main() -> ExitCode {
 
     if cli.locked {
         let trusted = core_gate_passes(root.as_deref());
-        let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
+        let (_, merged, _) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("den: --locked failed: {e}");
@@ -483,7 +530,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -530,7 +577,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             let attr = if let Some((alias, name)) = crate::nix::split_pkg_ref(&package) {
-                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                if let Ok((_, merged, _)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
                         format!("{url}#{name}")
                     } else {
@@ -581,7 +628,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -612,7 +659,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             if let Some((alias, q)) = crate::nix::split_pkg_ref(&query) {
-                if let Ok((_, merged)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                if let Ok((_, merged, _)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     if let Some(url) = merged.inputs.get(alias) {
                         let mut nix_cmd = Command::new("nix");
                         nix_cmd.args(["search", url, q]);
@@ -686,7 +733,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Status { json } => {
-            let (sources, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+            let (sources, merged, prov) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -706,6 +753,8 @@ fn main() -> ExitCode {
                         "packages": merged.packages,
                         "env_count": merged.env.len(),
                         "cached_profile": cached,
+                        "provenance": prov.sources,
+                        "overrides": prov.overrides,
                     })
                 );
             } else if !cli.quiet {
@@ -717,12 +766,18 @@ fn main() -> ExitCode {
                 println!("  Cache: {}", cached.as_deref().unwrap_or("miss"));
                 println!("  Packages ({}):", merged.packages.len());
                 for p in &merged.packages {
-                    println!("    • {p}");
+                    println!("    • {p}  [{}]", provenance_origin(&prov, "packages", p));
                 }
                 if !merged.env.is_empty() {
                     println!("  Env ({}):", merged.env.len());
                     for (k, v) in &merged.env {
-                        println!("    • {k}={v}");
+                        println!("    • {k}={v}  [{}]", provenance_origin(&prov, "env", k));
+                    }
+                }
+                if !prov.overrides.is_empty() {
+                    println!("  overrides ({}):", prov.overrides.len());
+                    for o in &prov.overrides {
+                        println!("    ! {}.{}: {} -> {}", o.section, o.key, o.from, o.to);
                     }
                 }
             }
@@ -742,7 +797,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
             let t0 = std::time::Instant::now();
-            let (sources, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (sources, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -984,7 +1039,7 @@ fn main() -> ExitCode {
                     eprintln!("den: {e}");
                     return ExitCode::from(3);
                 }
-                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("den: {e}");
@@ -1008,7 +1063,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::List { json } => {
-                let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+                let (_, merged, _) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                     Ok(v) => v,
                     Err(e) => return emit_err(json, &e, 1),
                 };
@@ -1043,7 +1098,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Deactivate { fish } => {
-            let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+            let (_, merged, _) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1081,7 +1136,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1128,7 +1183,7 @@ fn main() -> ExitCode {
                 }
             }
             let trusted = core_gate_passes(root.as_deref());
-            let (_, merged) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
+            let (_, merged, _) = match load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
@@ -1219,7 +1274,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1258,7 +1313,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1343,18 +1398,118 @@ fn main() -> ExitCode {
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
             let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
-            let lock_ok = if ensure_repo_allowed(root.as_deref(), TrustScope::Core, false).is_ok() {
-                merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
-                    .ok()
-                    .and_then(|(_, m)| check_lock(&m, root.as_deref(), true).ok())
-                    .map(|issues| issues.is_empty())
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            let base = root.as_deref().unwrap_or_else(|| Path::new("."));
+
+            // Configured-feature detection: optional tools are only required when the repo uses them.
+            let trusted = core_gate_passes(root.as_deref());
+            let manifest = load_merged(cli.use_default, cli.no_default, cli.repo.as_deref(), trusted)
+                .ok()
+                .map(|(_, m, _)| m);
+            let lock_ok = trusted
+                && manifest
+                    .as_ref()
+                    .and_then(|m| check_lock(m, root.as_deref(), true).ok())
+                    .is_some_and(|issues| issues.is_empty());
+            let uses_mv = manifest.as_ref().is_some_and(|m| {
+                m.packages.iter().any(|p| p.starts_with("mv."))
+                    || m.inputs.iter().any(|(a, u)| a == "mv" || u.contains("multiverse"))
+            });
+            let uses_services = manifest.as_ref().is_some_and(|m| !m.services.is_empty())
+                || base.join(".den/process-compose.yaml").exists();
+            let uses_just = base.join("justfile").exists() || base.join("Justfile").exists();
+            let uses_secretspec = base.join(".den/secretspec.toml").exists();
+            let envrc_uses_instant = fs::read_to_string(base.join(".envrc")).is_ok_and(|s| s.contains("direnv-instant"));
+
+            let checks = [
+                DoctorCheck {
+                    name: "nix",
+                    required: true,
+                    configured: true,
+                    ok: nix_ok,
+                    note: String::new(),
+                    hint: (!nix_ok).then(|| "install Nix: https://nixos.org/download".to_string()),
+                },
+                DoctorCheck {
+                    name: "direnv",
+                    required: true,
+                    configured: true,
+                    ok: direnv_ok,
+                    note: "den's shell hook runs 'direnv hook'".to_string(),
+                    hint: (!direnv_ok).then(|| "install direnv (https://direnv.net)".to_string()),
+                },
+                DoctorCheck {
+                    name: "direnv-instant",
+                    required: false,
+                    configured: direnv_instant_ok || envrc_uses_instant,
+                    ok: direnv_instant_ok,
+                    note: format!(
+                        "installed={}, .envrc uses it={}, den's hook uses direnv",
+                        yes_no(direnv_instant_ok),
+                        yes_no(envrc_uses_instant)
+                    ),
+                    hint: (envrc_uses_instant && !direnv_instant_ok)
+                        .then(|| "install direnv-instant (.envrc references it)".to_string()),
+                },
+                DoctorCheck {
+                    name: "mvs",
+                    required: false,
+                    configured: uses_mv,
+                    ok: mvs_ok,
+                    note: "needed by the multiverse input".to_string(),
+                    hint: (uses_mv && !mvs_ok).then(|| "install mvs on PATH (multiverse inputs need it)".to_string()),
+                },
+                DoctorCheck {
+                    name: "process-compose",
+                    required: false,
+                    configured: uses_services,
+                    ok: pc_ok,
+                    note: "needed by [services]".to_string(),
+                    hint: (uses_services && !pc_ok)
+                        .then(|| "install process-compose on PATH (or remove [services])".to_string()),
+                },
+                DoctorCheck {
+                    name: "just",
+                    required: false,
+                    configured: uses_just,
+                    ok: just_ok,
+                    note: "needed by justfile".to_string(),
+                    hint: (uses_just && !just_ok).then(|| "install just on PATH (a justfile exists)".to_string()),
+                },
+                DoctorCheck {
+                    name: "secretspec",
+                    required: false,
+                    configured: uses_secretspec,
+                    ok: secretspec_ok,
+                    note: "needed by .den/secretspec.toml".to_string(),
+                    hint: (uses_secretspec && !secretspec_ok)
+                        .then(|| "install secretspec on PATH (.den/secretspec.toml exists)".to_string()),
+                },
+                DoctorCheck {
+                    name: "den.lock",
+                    required: false,
+                    configured: has_repo,
+                    ok: lock_ok,
+                    note: "pins inputs, nixpkgs, packages_hash, and [envs] hubs".to_string(),
+                    hint: (has_repo && !lock_ok).then(|| {
+                        if trusted {
+                            "run 'den lock' to write or refresh .den/den.lock".to_string()
+                        } else {
+                            "run 'den allow' to trust this repo, then 'den lock'".to_string()
+                        }
+                    }),
+                },
+            ];
             let build_log_errors = fs::metadata(den_dir(root.as_deref()).join("build.log"))
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
+            let mut hints: Vec<String> = checks.iter().filter_map(|c| c.hint.clone()).collect();
+            if !has_repo {
+                hints.push("create .den/den.toml in the repo to configure den".to_string());
+            }
+            if build_log_errors {
+                hints.push("inspect the failed async build with 'den logs --build'".to_string());
+            }
+
             if json {
                 println!(
                     "{}",
@@ -1369,25 +1524,38 @@ fn main() -> ExitCode {
                         "secretspec": secretspec_ok,
                         "manifest": has_repo,
                         "lock_ok": lock_ok,
-                        "build_log_errors": build_log_errors
+                        "build_log_errors": build_log_errors,
+                        "checks": checks.iter().map(DoctorCheck::to_json).collect::<Vec<_>>(),
+                        "hints": hints,
                     })
                 );
             } else if !cli.quiet {
                 println!("{}", bold("den doctor"));
-                println!("  nix            : {}", if nix_ok { green("ok") } else { yellow("missing") });
-                println!("  direnv         : {}", if direnv_ok { green("ok") } else { yellow("missing") });
-                println!("  direnv-instant : {}", if direnv_instant_ok { green("ok") } else { yellow("missing") });
-                println!("  mvs            : {}", if mvs_ok { green("ok") } else { yellow("missing") });
-                println!("  process-compose: {}", if pc_ok { green("ok") } else { yellow("missing") });
-                println!("  just           : {}", if just_ok { green("ok") } else { yellow("missing") });
-                println!("  secretspec     : {}", if secretspec_ok { green("ok") } else { yellow("missing") });
+                for c in &checks {
+                    let status = doctor_status(c);
+                    let painted = if !c.configured {
+                        status.to_string()
+                    } else if c.ok {
+                        green(status)
+                    } else {
+                        yellow(status)
+                    };
+                    let note = if c.note.is_empty() { String::new() } else { format!("  ({})", c.note) };
+                    println!("  {:<16}: {painted}{note}", c.name);
+                }
                 println!(
-                    "  .den/den.toml  : {}",
+                    "  {:<16}: {}",
+                    ".den/den.toml",
                     if has_repo { green("present") } else { yellow("not initialized") }
                 );
-                println!("  den.lock       : {}", if lock_ok { green("ok") } else { yellow("missing/stale") });
                 if build_log_errors {
-                    println!("  build.log      : {}", yellow("has errors (see 'den logs --build')"));
+                    println!("  {:<16}: {}", "build.log", yellow("has errors (see 'den logs --build')"));
+                }
+                if !hints.is_empty() {
+                    println!("  {}", bold("hints:"));
+                    for h in &hints {
+                        println!("    • {h}");
+                    }
                 }
             }
             if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
@@ -1397,7 +1565,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1435,7 +1603,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1475,7 +1643,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1513,7 +1681,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1550,7 +1718,7 @@ fn main() -> ExitCode {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
                 return emit_err(json, &e, 3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
@@ -1573,7 +1741,7 @@ fn main() -> ExitCode {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
@@ -1596,7 +1764,7 @@ fn main() -> ExitCode {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
             };
@@ -1654,7 +1822,7 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+            let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("den: {e}");
@@ -1694,7 +1862,7 @@ fn main() -> ExitCode {
                 }
             }
             if publish {
-                let (_, merged) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                let (_, merged, _) = match merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("den: {e}");
@@ -1754,7 +1922,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{merge_into, DenManifest};
+    use crate::manifest::{merge_layer, DenManifest, Provenance};
     use crate::nix::{extract_locked_url, is_valid_nix_ident, nix_str_escape, split_pkg_ref};
     use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};
     use std::time::Duration;
@@ -1821,7 +1989,7 @@ mod tests {
         let mut src = DenManifest::default();
         src.services.insert("web".into(), "echo hi".into());
         src.env.insert("FOO".into(), "bar".into());
-        merge_into(&mut dst, src);
+        merge_layer(&mut dst, src, "default", &mut Provenance::default());
         assert_eq!(dst.services.get("web").map(String::as_str), Some("echo hi"));
         let env_map = build_env(&dst, "127.0.1.2", Some("/nix/store/xyz"));
         assert_eq!(env_map.get("DEN_HOST").map(String::as_str), Some("127.0.1.2"));
