@@ -1,4 +1,4 @@
-//! CLI contract tests for `den doctor --json` and `den lock --help`. Each test runs the built `den`
+//! CLI contract tests for `den env doctor --json` and `den input lock --help`. Each test runs the built `den`
 //! binary with an isolated HOME and a throwaway repo.
 
 use std::fs;
@@ -55,7 +55,7 @@ fn doctor_json_reports_core_and_configured_checks() {
     fs::write(sb.repo().join(".den/den.toml"), "packages = [\"mv.hello\"]\n").unwrap();
     fs::write(sb.repo().join("justfile"), "default:\n\techo hi\n").unwrap();
 
-    let out = sb.den(&["doctor", "--json"]);
+    let out = sb.den(&["env", "doctor", "--json"]);
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
 
     // Existing top-level keys are kept.
@@ -89,7 +89,7 @@ fn doctor_json_reports_core_and_configured_checks() {
 #[test]
 fn doctor_json_without_manifest_hints_at_init() {
     let sb = Sandbox::new("nomanifest");
-    let out = sb.den(&["doctor", "--json"]);
+    let out = sb.den(&["env", "doctor", "--json"]);
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
     assert_eq!(doc["manifest"], false);
     assert_eq!(check(&doc, "mvs")["configured"], false);
@@ -99,11 +99,11 @@ fn doctor_json_without_manifest_hints_at_init() {
 #[test]
 fn lock_help_states_what_den_lock_pins() {
     let sb = Sandbox::new("lockhelp");
-    let out = sb.den(&["lock", "--help"]);
+    let out = sb.den(&["input", "lock", "--help"]);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     for needle in ["packages_hash", "nixpkgs", "[envs]", "closure"] {
-        assert!(text.contains(needle), "den lock --help missing '{needle}':\n{text}");
+        assert!(text.contains(needle), "den input lock --help missing '{needle}':\n{text}");
     }
 }
 
