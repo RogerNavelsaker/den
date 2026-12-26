@@ -63,13 +63,21 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
         .and_then(|u| u.as_str())
         .or_else(|| v.get("url").and_then(|u| u.as_str()))?;
     if let Some(rev) = v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()) {
+        if let Some(repo) = base.strip_prefix("github:") {
+            let (path, query) = repo.split_once('?').map_or((repo, ""), |(p, q)| (p, q));
+            let segments: Vec<_> = path.split('/').collect();
+            if segments.len() == 3 && segments[2] != rev {
+                let suffix = if query.is_empty() { String::new() } else { format!("?{query}") };
+                return Some(format!("github:{}/{}/{rev}{suffix}", segments[0], segments[1]));
+            }
+        }
         if !base.contains(rev) {
             let sep = if base.contains('?') { '&' } else { '?' };
             return Some(format!("{base}{sep}rev={rev}"));
         }
     }
     if let Some(hash) = v.get("locked").and_then(|l| l.get("narHash")).and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
-        if v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
+        if !base.contains("narHash=") && v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
             let sep = if base.contains('?') { '&' } else { '?' };
             return Some(format!("{base}{sep}narHash={}", hash.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")));
         }
@@ -146,7 +154,7 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// input they are rejected instead of silently installing the tip.
 /// Nix helper: use the multiverse `fast` attr when it evaluates, else the slow one.
 pub(crate) const DEN_FAST_LET: &str =
-    "_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;";
+    "_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;";
 
 pub(crate) fn pkg_expr(
     p: &str,
@@ -180,6 +188,9 @@ fn pkg_expr_mode(
     is_mv: bool,
     fast: bool,
 ) -> Result<String, String> {
+    if !is_valid_nix_ident(alias) || !name.split('.').all(is_valid_nix_ident) || output.is_some_and(|o| !is_valid_nix_ident(o)) {
+        return Err(format!("invalid package identifier in '{p}'"));
+    }
     let out = output.map(|o| format!(".{o}")).unwrap_or_default();
     if !is_mv {
         if let Some(r) = rev {
@@ -207,12 +218,12 @@ fn pkg_expr_mode(
         Some(r) => {
             let escaped_r = nix_str_escape(r);
             format!(
-                "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out}) (({alias}.at {escaped_r}).{name}{out}))"
+                "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out} or null) (({alias}.at {escaped_r}).{name}{out}))"
             )
         }
         None if !fast => format!("({alias}.tip.{name}{out})"),
         None => format!(
-            "(_denFast ({alias}.fast.tip.\"{name}\"{out}) ({alias}.tip.{name}{out}))"
+            "(_denFast ({alias}.fast.tip.\"{name}\"{out} or null) ({alias}.tip.{name}{out}))"
         ),
     })
 }
@@ -415,7 +426,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
             }
         }
         let out = Command::new("nix")
-            .args(["flake", "metadata", "--json", url])
+            .args(["flake", "metadata", "--json", "--", url])
             .output()
             .map_err(|e| format!("failed to run nix for '{alias}': {e}"))?;
         if !out.status.success() {
@@ -424,27 +435,24 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        locked.insert(
-            alias.clone(),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        );
+        let metadata = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        validate_locked_metadata(&metadata).map_err(|e| format!("lock failed for '{alias}': {e} metadata"))?;
+        locked.insert(alias.clone(), metadata);
         locked.insert(format!("url:{alias}"), url.clone());
     }
     if let Some(meta) = previous.get("nixpkgs").filter(|m| validate_locked_metadata(m).is_ok()) {
         locked.entry("nixpkgs".to_string()).or_insert_with(|| meta.clone());
     }
     if !locked.contains_key("nixpkgs") {
-        if let Ok(out) = Command::new("nix")
-            .args(["flake", "metadata", "--json", "nixpkgs"])
-            .output()
-        {
-            if out.status.success() {
-                locked.insert(
-                    "nixpkgs".to_string(),
-                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                );
-            }
+        let out = Command::new("nix")
+            .args(["flake", "metadata", "--json", "--", "nixpkgs"])
+            .output().map_err(|e| format!("lock failed for 'nixpkgs': {e}"))?;
+        if !out.status.success() {
+            return Err(format!("lock failed for 'nixpkgs': {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        let metadata = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        validate_locked_metadata(&metadata).map_err(|e| format!("lock failed for 'nixpkgs': {e} metadata"))?;
+        locked.insert("nixpkgs".to_string(), metadata);
     }
     locked.insert(
         "packages_hash".to_string(),
@@ -1011,13 +1019,26 @@ mod pin_tests {
     use super::*;
 
     #[test]
+    fn rejects_invalid_nix_identifiers() {
+        for (alias, name, output) in [("bad!", "hello", None), ("nx", "hello.bad!", None), ("nx", "hello", Some("bad!"))] {
+            assert!(pkg_expr("test", alias, name, None, output, true).is_err());
+        }
+    }
+
+    #[test]
+    fn locked_url_keeps_existing_ref_and_hash() {
+        assert_eq!(extract_locked_url(r#"{"locked":{"url":"github:o/r/main","rev":"abc"}}"#).as_deref(), Some("github:o/r/abc"));
+        assert_eq!(extract_locked_url(r#"{"locked":{"url":"https://x?narHash=existing","narHash":"sha256-abc"}}"#).as_deref(), Some("https://x?narHash=existing"));
+    }
+
+    #[test]
     fn pins_work_on_multiverse_inputs() {
-        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\") ((mv.at \"abc1234\").hello))");
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\" or null) ((mv.at \"abc1234\").hello))");
         assert_eq!(
             pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), None, true).unwrap(),
             "(mv.daysBehind \"2026-01-02\" 3).hello"
         );
-        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\") (mv.tip.hello))");
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\" or null) (mv.tip.hello))");
     }
 
     #[test]
@@ -1037,19 +1058,19 @@ mod pin_tests {
     fn multiverse_tip_and_rev_emit_fast_with_fallback_and_output() {
         assert_eq!(
             pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, None, true).unwrap(),
-            "(_denFast (nx.fast.tip.\"jetbrains.idea\") (nx.tip.jetbrains.idea))"
+            "(_denFast (nx.fast.tip.\"jetbrains.idea\" or null) (nx.tip.jetbrains.idea))"
         );
         assert_eq!(
             pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), None, true).unwrap(),
-            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\") ((nx.at \"abc\").jetbrains.idea))"
+            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\" or null) ((nx.at \"abc\").jetbrains.idea))"
         );
         assert_eq!(
             pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), true).unwrap(),
-            "(_denFast (nx.fast.tip.\"hello\".dev) (nx.tip.hello.dev))"
+            "(_denFast (nx.fast.tip.\"hello\".dev or null) (nx.tip.hello.dev))"
         );
         assert_eq!(
             pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), Some("dev"), true).unwrap(),
-            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev) ((nx.at \"abc\").hello.dev))"
+            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev or null) ((nx.at \"abc\").hello.dev))"
         );
     }
 
@@ -1068,6 +1089,6 @@ mod pin_tests {
 
     #[test]
     fn build_profile_defines_den_fast_helper() {
-        assert!(DEN_FAST_LET.contains("_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;"));
+        assert!(DEN_FAST_LET.contains("_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;"));
     }
 }
