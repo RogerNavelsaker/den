@@ -43,18 +43,6 @@ pub fn is_valid_nix_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '\'')
 }
 
-fn is_date_or_git_rev(s: &str) -> bool {
-    let b = s.as_bytes();
-    let is_date = b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit);
-    let is_git_rev = s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit());
-    is_date || is_git_rev
-}
-
 pub fn split_pkg_ref(pkg_ref: &str) -> Option<(&str, &str)> {
     let dot = pkg_ref.find('.');
     let colon = pkg_ref.find(':');
