@@ -44,6 +44,68 @@ pub fn pkg_selector_rev(p: &str) -> Option<&str> {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum NixTarget {
+    /// `<url>#<attr>` flake installable.
+    Installable(String),
+    /// Nix expression for `nix run --impure --expr`.
+    Expr(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RunPlan {
+    /// `mvs run` spec; `None` when mvs cannot express the request (`^output`, `daysBehind`, non-multiverse).
+    pub mvs_spec: Option<String>,
+    pub nix: NixTarget,
+}
+
+/// Plans `den pkg run <[alias.]name[@rev][^output]>`; `inputs` URLs are already lock-resolved.
+pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunPlan, String> {
+    let (base, output) = match package.split_once('^') {
+        Some((b, o)) => (b, Some(o)),
+        None => (package, None),
+    };
+    let (pkg_ref, rev) = match base.split_once('@') {
+        Some((b, r)) => (b, Some(r).filter(|r| !r.is_empty())),
+        None => (base, None),
+    };
+    let qualified = crate::nix::split_pkg_ref(pkg_ref).filter(|(a, _)| inputs.contains_key(*a));
+    let mv_alias = inputs.values().any(|u| is_multiverse_url(u)).then(|| multiverse_alias(inputs));
+    let (alias, name) = match (qualified, &mv_alias) {
+        (Some((a, n)), _) => (Some(a.to_string()), n),
+        (None, Some(a)) => (Some(a.clone()), pkg_ref),
+        (None, None) if !pkg_ref.contains('.') => (None, pkg_ref),
+        (None, None) => {
+            let a = pkg_ref.split(['.', ':']).next().unwrap_or(pkg_ref);
+            return Err(format!("unknown input '{a}' in '{package}'; see 'den input list'"));
+        }
+    };
+    if name.is_empty() {
+        return Err(format!("empty package name in '{package}'"));
+    }
+    let Some(alias) = alias else {
+        let out = output.map(|o| format!("^{o}")).unwrap_or_default();
+        return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Installable(format!("nixpkgs#{name}{out}")) });
+    };
+    let url = &inputs[&alias];
+    if !is_multiverse_url(url) {
+        let out = output.map(|o| format!("^{o}")).unwrap_or_default();
+        return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Installable(format!("{url}#{name}{out}")) });
+    }
+    let is_days = rev.is_some_and(|r| r.starts_with("daysBehind:"));
+    let mvs_spec = (output.is_none() && !is_days).then(|| match rev {
+        Some(r) => format!("{name}@{r}"),
+        None => name.to_string(),
+    });
+    let expr = crate::nix::pkg_expr(package, "m", name, rev, output, true)?;
+    let nix = NixTarget::Expr(format!(
+        "let m = (builtins.getFlake {}).multiverse.${{builtins.currentSystem}}; {} in {expr}",
+        crate::nix::nix_str_escape(url),
+        crate::nix::DEN_FAST_LET
+    ));
+    Ok(RunPlan { mvs_spec, nix })
+}
+
+#[derive(Debug, PartialEq)]
 pub struct PkgInfo {
     pub version: String,
     pub outputs: Vec<String>,
@@ -315,5 +377,34 @@ mod tests {
         assert_eq!(qualified_query("np.ripgrep", &inputs()), Some(("np", "ripgrep")));
         assert_eq!(qualified_query("python3.12", &inputs()), None);
         assert_eq!(qualified_query("ripgrep", &inputs()), None);
+    }
+
+    #[test]
+    fn plan_run_multiverse_uses_mvs_then_expr() {
+        let inputs = BTreeMap::from([("nx".to_string(), "github:x/multiverse".to_string())]);
+        let p = plan_run("nx.hello@abc", &inputs).unwrap();
+        assert_eq!(p.mvs_spec.as_deref(), Some("hello@abc"));
+        let NixTarget::Expr(x) = p.nix else { panic!() };
+        assert!(x.contains("m.fast.at \"abc\"") && x.contains("_denFast"));
+        // unqualified dotted name resolves against the multiverse input
+        let p = plan_run("jetbrains.idea", &inputs).unwrap();
+        assert_eq!(p.mvs_spec.as_deref(), Some("jetbrains.idea"));
+    }
+
+    #[test]
+    fn plan_run_output_and_days_behind_skip_mvs() {
+        let inputs = BTreeMap::from([("nx".to_string(), "github:x/multiverse".to_string())]);
+        assert_eq!(plan_run("nx.hello^dev", &inputs).unwrap().mvs_spec, None);
+        assert_eq!(plan_run("nx.hello@daysBehind:3:2026-01-02", &inputs).unwrap().mvs_spec, None);
+    }
+
+    #[test]
+    fn plan_run_non_multiverse_installable() {
+        let inputs = BTreeMap::from([("nixpkgs".to_string(), "github:NixOS/nixpkgs".to_string())]);
+        let p = plan_run("nixpkgs.hello", &inputs).unwrap();
+        assert_eq!(p.mvs_spec, None);
+        assert_eq!(p.nix, NixTarget::Installable("github:NixOS/nixpkgs#hello".into()));
+        assert_eq!(plan_run("hello", &BTreeMap::new()).unwrap().nix, NixTarget::Installable("nixpkgs#hello".into()));
+        assert!(plan_run("zz.hello", &BTreeMap::new()).is_err());
     }
 }
