@@ -269,7 +269,7 @@ pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
         None => {
             let name = load_manifest_strict(&src.join("den.toml"))?
                 .name
-                .ok_or("no name in .den/den.toml; pass <hub>:<name> to den push")?;
+                .ok_or("no name in .den/den.toml; pass <hub>:<name> to den hub push")?;
             let hub = configured_hub().ok_or("no hub configured in ~/.config/den/config.toml")?;
             (hub, name)
         }
@@ -303,7 +303,7 @@ pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let message = format!("den push {name}");
+    let message = format!("den hub push {name}");
     let mut commit = vec!["commit", "--quiet", "-m", message.as_str(), "--"];
     commit.extend(&specs);
     git(&hub_root, &commit)?;
@@ -344,7 +344,7 @@ pub fn render_envs_plain(local: &[String], hubs: &[HubEnv]) -> String {
     out
 }
 
-/// TTY stdout: each line tagged `local` or `hub` so `<hub-alias>.<env>` can be copied into `include` or `den pull`.
+/// TTY stdout: each line tagged `local` or `hub` so `<hub-alias>.<env>` can be copied into `include` or `den hub pull`.
 pub fn render_envs_table(local: &[String], hubs: &[HubEnv]) -> String {
     let mut out = String::new();
     for p in local {
