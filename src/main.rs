@@ -20,7 +20,7 @@ use crate::manifest::{
     DenManifest, MergedManifest, Provenance, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
     ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
-    revoke_allow, TrustScope,
+    record_allow, revoke_allow, TrustScope,
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
@@ -311,7 +311,7 @@ enum TaskCmd {
     /// Run a named [scripts] command from den.toml.
     Run {
         name: String,
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// List justfile recipes (just -f .den/justfile --list).
@@ -476,6 +476,15 @@ fn provenance_origin<'a>(prov: &'a Provenance, section: &str, key: &str) -> &'a 
     prov.sources.get(section).and_then(|m| m.get(key)).map(String::as_str).unwrap_or("?")
 }
 
+/// `.envrc` next to a `<root>/.den/den.toml`; none for custom manifests outside a `.den` directory.
+fn envrc_for_manifest(manifest: &Path) -> Option<PathBuf> {
+    let dir = manifest.parent()?;
+    if dir.file_name().and_then(|f| f.to_str()) != Some(".den") {
+        return None;
+    }
+    dir.parent().map(|r| r.join(".envrc"))
+}
+
 /// Whether the Core gate passes for `root`; the same check the gated commands use.
 fn core_gate_passes(root: Option<&Path>) -> bool {
     ensure_repo_allowed(root, TrustScope::Core, false).is_ok()
@@ -531,40 +540,57 @@ fn main() -> ExitCode {
         Domain::Env { cmd: EnvCmd::Init } => {
             let base_dir = den_dir(root.as_deref());
             let manifest = base_dir.join("den.toml");
-            if !manifest.exists() {
-                if let Err(e) = fs::create_dir_all(&base_dir) {
-                    eprintln!("error creating {}: {e}", base_dir.display());
-                    return ExitCode::from(1);
+            if let Err(e) = fs::create_dir_all(&base_dir) {
+                eprintln!("error creating {}: {e}", base_dir.display());
+                return ExitCode::from(1);
+            }
+            let gitignore = base_dir.join(".gitignore");
+            if !gitignore.exists() {
+                if let Err(e) = fs::write(&gitignore, ".cache\n.gc-root\nbuild.log\nbuild.lock\n") {
+                    eprintln!("den: warning: {}: {e}", gitignore.display());
                 }
+            }
+            // Only files this command creates are auto-trusted; pre-existing ones need explicit review.
+            let manifest_created = !manifest.exists();
+            if manifest_created {
                 let template = "packages = []\n\n[inputs]\nnx = \"github:fzakaria/nixpkgs-multiverse\"\n";
                 if let Err(e) = fs::write(&manifest, template) {
                     eprintln!("error writing {}: {e}", manifest.display());
                     return ExitCode::from(1);
                 }
                 println!("{} {}", green("created"), manifest.display());
+            } else {
+                println!("{} exists; review and run 'den trust allow'", manifest.display());
             }
             let envrc = root.as_deref().unwrap_or_else(|| Path::new(".")).join(".envrc");
-            if !envrc.exists() {
+            let envrc_created = !envrc.exists();
+            if envrc_created {
                 if let Err(e) = fs::write(&envrc, "eval \"$(den env activate --if-allowed --async)\"\n") {
                     eprintln!("den: warning: {}: {e}", envrc.display());
                 } else {
                     println!("{} {}", green("created"), envrc.display());
                 }
+            } else {
+                println!("{} exists; review and run 'direnv allow'", envrc.display());
             }
-            if let Err(e) = allow_current_dir(cli.base, cli.repo.as_deref()) {
-                eprintln!("den: warning: {e}");
+            if manifest_created {
+                if let Err(e) = record_allow(&manifest) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
             }
-            if envrc.exists() {
+            if envrc_created && envrc.exists() {
                 let _ = Command::new("direnv").arg("allow").arg(&envrc).output();
             }
             if !cli.quiet && !is_agent_or_ci() {
-                println!("⚡︎ {} {} (allowed)", green("initialized"), manifest.display());
+                let state = if manifest_created { "allowed" } else { "not allowed" };
+                println!("⚡︎ {} {} ({state})", green("initialized"), manifest.display());
             }
             ExitCode::SUCCESS
         }
         Domain::Trust { cmd: TrustCmd::Allow } => match allow_current_dir(cli.base, cli.repo.as_deref()) {
             Ok(p) => {
-                let envrc = p.parent().and_then(|d| d.parent()).map(|r| r.join(".envrc"));
+                let envrc = envrc_for_manifest(&p);
                 if let Some(ref e) = envrc {
                     if e.exists() {
                         let _ = Command::new("direnv").arg("allow").arg(e).output();
@@ -591,7 +617,7 @@ fn main() -> ExitCode {
                 eprintln!("error: {e}");
                 return ExitCode::from(1);
             }
-            let envrc = manifest.parent().and_then(|d| d.parent()).map(|r| r.join(".envrc"));
+            let envrc = envrc_for_manifest(&manifest);
             if let Some(ref e) = envrc {
                 if e.exists() {
                     let _ = Command::new("direnv").arg("deny").arg(e).output();
@@ -1369,6 +1395,24 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
+            if let Some(script) = merged.scripts.get(name.as_str()) {
+                // `sh -c <script> den-task <args...>`: args become $1.. and "$@".
+                return match Command::new("sh")
+                    .arg("-c")
+                    .arg(script)
+                    .arg(name)
+                    .args(args)
+                    .current_dir(base_dir)
+                    .envs(&env_map)
+                    .status()
+                {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let just_file = den_dir(root.as_deref()).join("justfile");
             match Command::new("just")
                 .arg("-f")
@@ -1887,6 +1931,14 @@ fn main() -> ExitCode {
             let envs = merged_manifest_no_fetch(cli.base, cli.no_base, cli.repo.as_deref())
                 .map(|(_, m, _)| m.envs)
                 .unwrap_or_default();
+            // A manifest-defined [envs] URL is untrusted input: gate before cloning it.
+            let via_alias = target.split_once('.').is_some_and(|(alias, _)| envs.contains_key(alias));
+            if via_alias {
+                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                    eprintln!("den: {e}");
+                    return ExitCode::from(3);
+                }
+            }
             let dest = match hub::pull(&target, &dest_root, force, &envs) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1902,6 +1954,13 @@ fn main() -> ExitCode {
                     println!("not allowed or built; run 'den trust allow' then 'den env build' (or pass --allow)");
                 }
                 return ExitCode::SUCCESS;
+            }
+            // --allow is an explicit opt-in; show exactly what is being trusted and built.
+            eprintln!("den: --allow trusting pulled files in {}:", dest.display());
+            for f in hub::ENTRY_FILES {
+                if let Ok(bytes) = fs::read(dest.join(f)) {
+                    eprintln!("  {f}  {} bytes  {}", bytes.len(), shell::stable_hash_hex(&bytes));
+                }
             }
             if let Err(e) = allow_current_dir(cli.base, cli.repo.as_deref()) {
                 eprintln!("den: {e}");
