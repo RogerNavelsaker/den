@@ -1,0 +1,209 @@
+//! Parsing and rendering for `den search`. Every hit is a copy-pasteable `<alias>.<pkg>` ref.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+/// Flake URLs for multiverse inputs carry `multiverse` in their name.
+pub fn is_multiverse_url(url: &str) -> bool {
+    url.contains("multiverse")
+}
+
+/// Alias of the first multiverse `[inputs]` entry, defaulting to `nx`.
+pub fn multiverse_alias(inputs: &BTreeMap<String, String>) -> String {
+    inputs
+        .iter()
+        .find(|(_, url)| is_multiverse_url(url))
+        .map_or("nx", |(alias, _)| alias.as_str())
+        .to_string()
+}
+
+/// `<alias>.<q>` where `<alias>` is a configured input: returns `(alias, q)`.
+pub fn qualified_query<'a>(query: &'a str, inputs: &BTreeMap<String, String>) -> Option<(&'a str, &'a str)> {
+    let (alias, q) = query.split_once('.')?;
+    inputs.contains_key(alias).then_some((alias, q))
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Hit {
+    pub alias: String,
+    pub attr: String,
+    pub version: String,
+    /// `status` for mvs hits, `description` for `nix search` hits.
+    pub extra_key: &'static str,
+    pub extra: String,
+}
+
+impl Hit {
+    pub fn reference(&self) -> String {
+        format!("{}.{}", self.alias, self.attr)
+    }
+}
+
+/// `nix search --json` emits `{ "<flake>#<legacyPackages.<system>.<attr>>": { "version", "description", "pname" } }`.
+pub fn parse_nix_search(json_text: &str, alias: &str) -> Result<Vec<Hit>, String> {
+    let map: serde_json::Map<String, Value> =
+        serde_json::from_str(json_text).map_err(|e| format!("unparseable nix search output: {e}"))?;
+    Ok(map
+        .iter()
+        .map(|(key, val)| Hit {
+            alias: alias.to_string(),
+            attr: nix_attr(key),
+            version: str_field(val, "version"),
+            extra_key: "description",
+            extra: str_field(val, "description"),
+        })
+        .collect())
+}
+
+/// `mvs query search --json` emits an array of `{ "attr"|"name", "version", "status" }` objects.
+pub fn parse_mvs_search(json_text: &str, alias: &str) -> Result<Vec<Hit>, String> {
+    let items: Vec<Value> =
+        serde_json::from_str(json_text).map_err(|e| format!("unparseable mvs search output: {e}"))?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let attr = ["attr", "name", "pname"]
+                .iter()
+                .map(|k| str_field(item, k))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            Hit {
+                alias: alias.to_string(),
+                attr,
+                version: str_field(item, "version"),
+                extra_key: "status",
+                extra: str_field(item, "status"),
+            }
+        })
+        .collect())
+}
+
+/// Drops the flake prefix and `legacyPackages.<system>.` so `nixpkgs#legacyPackages.x86_64-linux.ripgrep` becomes `ripgrep`.
+fn nix_attr(key: &str) -> String {
+    let path = key.rsplit_once('#').map_or(key, |(_, p)| p);
+    let mut parts = path.split('.');
+    match parts.next() {
+        Some("legacyPackages") => {
+            parts.next();
+            parts.collect::<Vec<_>>().join(".")
+        }
+        _ => path.to_string(),
+    }
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+pub fn render_json(hits: &[Hit]) -> String {
+    let matches: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            json!({
+                "ref": h.reference(),
+                "alias": h.alias,
+                "attr": h.attr,
+                "version": h.version,
+                h.extra_key: h.extra,
+            })
+        })
+        .collect();
+    json!({ "schema_version": 1, "matches": matches }).to_string()
+}
+
+/// Piped stdout: one `<alias>.<pkg>` per line, so `den search rg | head -1 | xargs den add` works.
+pub fn render_plain(hits: &[Hit]) -> String {
+    hits.iter().map(|h| format!("{}\n", h.reference())).collect()
+}
+
+/// TTY stdout: aligned `<alias>.<pkg>  <version>  <status|description>` columns.
+pub fn render_table(hits: &[Hit]) -> String {
+    let refs: Vec<String> = hits.iter().map(Hit::reference).collect();
+    let ref_w = refs.iter().map(String::len).max().unwrap_or(0);
+    let ver_w = hits.iter().map(|h| h.version.len()).max().unwrap_or(0);
+    hits.iter()
+        .zip(&refs)
+        .map(|(h, r)| format!("{}\n", format!("{r:<ref_w$}  {:<ver_w$}  {}", h.version, h.extra).trim_end()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mvs_hits_become_alias_refs() {
+        let raw = r#"[{"attr":"ripgrep","version":"16.0.0","status":"current"}]"#;
+        let hits = parse_mvs_search(raw, "nx").unwrap();
+        assert_eq!(hits[0].reference(), "nx.ripgrep");
+        let json: Value = serde_json::from_str(&render_json(&hits)).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["matches"][0]["ref"], "nx.ripgrep");
+        assert_eq!(json["matches"][0]["alias"], "nx");
+        assert_eq!(json["matches"][0]["attr"], "ripgrep");
+        assert_eq!(json["matches"][0]["version"], "16.0.0");
+        assert_eq!(json["matches"][0]["status"], "current");
+    }
+
+    #[test]
+    fn nix_hits_strip_flake_and_system_and_use_description() {
+        let raw = r#"{"nixpkgs#legacyPackages.x86_64-linux.ripgrep":{"version":"14.1.0","description":"fast grep"}}"#;
+        let hits = parse_nix_search(raw, "nixpkgs").unwrap();
+        assert_eq!(hits[0].reference(), "nixpkgs.ripgrep");
+        let json: Value = serde_json::from_str(&render_json(&hits)).unwrap();
+        assert_eq!(json["matches"][0]["ref"], "nixpkgs.ripgrep");
+        assert_eq!(json["matches"][0]["description"], "fast grep");
+        assert!(json["matches"][0].get("status").is_none());
+    }
+
+    #[test]
+    fn plain_output_is_one_ref_per_line() {
+        let hits = parse_mvs_search(
+            r#"[{"attr":"ripgrep","version":"1"},{"attr":"ripgrep-all","version":"2"}]"#,
+            "nx",
+        )
+        .unwrap();
+        assert_eq!(render_plain(&hits), "nx.ripgrep\nnx.ripgrep-all\n");
+    }
+
+    #[test]
+    fn table_puts_ref_first_and_aligns_columns() {
+        let hits = parse_mvs_search(
+            r#"[{"attr":"ripgrep","version":"16.0.0","status":"current"},{"attr":"fd","version":"10","status":"old"}]"#,
+            "nx",
+        )
+        .unwrap();
+        assert_eq!(render_table(&hits), "nx.ripgrep  16.0.0  current\nnx.fd       10      old\n");
+    }
+
+    #[test]
+    fn unparseable_output_is_an_error() {
+        assert!(parse_mvs_search("not json", "nx").is_err());
+        assert!(parse_nix_search("[]", "nixpkgs").is_err());
+    }
+
+    fn inputs() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("nx".to_string(), "github:o/multiverse".to_string()),
+            ("np".to_string(), "github:NixOS/nixpkgs".to_string()),
+        ])
+    }
+
+    #[test]
+    fn multiverse_alias_picks_multiverse_input_or_defaults_to_nx() {
+        assert_eq!(multiverse_alias(&inputs()), "nx");
+        let mut only_nixpkgs = inputs();
+        only_nixpkgs.remove("nx");
+        assert_eq!(multiverse_alias(&only_nixpkgs), "nx");
+        let renamed = BTreeMap::from([("mv".to_string(), "github:o/multiverse".to_string())]);
+        assert_eq!(multiverse_alias(&renamed), "mv");
+    }
+
+    #[test]
+    fn qualified_query_requires_configured_alias() {
+        assert_eq!(qualified_query("np.ripgrep", &inputs()), Some(("np", "ripgrep")));
+        assert_eq!(qualified_query("python3.12", &inputs()), None);
+        assert_eq!(qualified_query("ripgrep", &inputs()), None);
+    }
+}
