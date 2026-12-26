@@ -101,6 +101,40 @@ pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<
     (ckey == key && cpath.starts_with("/nix/store/") && Path::new(cpath).exists()).then(|| cpath.to_string())
 }
 
+/// Renders the Nix attribute expression for one `<input>.<pkg>[@<rev>]` selector.
+/// `@rev` / `@daysBehind:` pins are only valid on multiverse inputs; on any other
+/// input they are rejected instead of silently installing the tip.
+fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
+    if !is_mv {
+        if let Some(r) = rev {
+            return Err(format!(
+                "cannot pin '@{r}' on non-multiverse input '{alias}'; use a multiverse input or pin '{alias}' in [inputs] / den.lock"
+            ));
+        }
+        return Ok(format!("{alias}.{name}"));
+    }
+    Ok(match rev {
+        Some(r) if r.starts_with("daysBehind:") => {
+            let rest = r.trim_start_matches("daysBehind:");
+            let Some((d, anchor)) = rest.split_once(':') else {
+                return Err(format!(
+                    "package '{p}': daysBehind requires an explicit anchor date (daysBehind:<days>:<YYYY-MM-DD>)"
+                ));
+            };
+            if d.is_empty() || !d.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("package '{p}': daysBehind days '{d}' must be a non-negative integer"));
+            }
+            let escaped_anchor = nix_str_escape(anchor);
+            format!("({alias}.daysBehind {escaped_anchor} {d}).{name}")
+        }
+        Some(r) => {
+            let escaped_r = nix_str_escape(r);
+            format!("({alias}.at {escaped_r}).{name}")
+        }
+        None => format!("{alias}.tip.{name}"),
+    })
+}
+
 pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option<String>, String> {
     let base_dir = den_dir(root);
     let den_nix_path = base_dir.join("den.nix");
@@ -170,30 +204,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
                 .get(alias)
                 .map(|u| u.contains("multiverse"))
                 .unwrap_or(false);
-        let expr = if is_mv {
-            match rev {
-                Some(r) if r.starts_with("daysBehind:") => {
-                    let rest = r.trim_start_matches("daysBehind:");
-                    let Some((d, anchor)) = rest.split_once(':') else {
-                        return Err(format!(
-                            "package '{p}': daysBehind requires an explicit anchor date (daysBehind:<days>:<YYYY-MM-DD>)"
-                        ));
-                    };
-                    if d.is_empty() || !d.chars().all(|c| c.is_ascii_digit()) {
-                        return Err(format!("package '{p}': daysBehind days '{d}' must be a non-negative integer"));
-                    }
-                    let escaped_anchor = nix_str_escape(anchor);
-                    format!("({alias}.daysBehind {escaped_anchor} {d}).{name}")
-                }
-                Some(r) => {
-                    let escaped_r = nix_str_escape(r);
-                    format!("({alias}.at {escaped_r}).{name}")
-                }
-                None => format!("{alias}.tip.{name}"),
-            }
-        } else {
-            format!("{alias}.{name}")
-        };
+        let expr = pkg_expr(p, alias, name, rev, is_mv)?;
         pkg_exprs.push(match output {
             Some(out) => format!("{expr}.{out}"),
             None => expr,
@@ -782,5 +793,33 @@ mod lock_tests {
             }
         }
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn pins_work_on_multiverse_inputs() {
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), true).unwrap(), "(mv.at \"abc1234\").hello");
+        assert_eq!(
+            pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), true).unwrap(),
+            "(mv.daysBehind \"2026-01-02\" 3).hello"
+        );
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, true).unwrap(), "mv.tip.hello");
+    }
+
+    #[test]
+    fn pins_rejected_on_non_multiverse_inputs() {
+        let rev = pkg_expr("nx.hello@abc1234", "nx", "hello", Some("abc1234"), false).unwrap_err();
+        assert_eq!(
+            rev,
+            "cannot pin '@abc1234' on non-multiverse input 'nx'; use a multiverse input or pin 'nx' in [inputs] / den.lock"
+        );
+        let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), false)
+            .unwrap_err();
+        assert!(days.contains("cannot pin '@daysBehind:3:2026-01-02' on non-multiverse input 'nx'"));
+        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, false).unwrap(), "nx.hello");
     }
 }
