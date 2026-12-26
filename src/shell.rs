@@ -93,10 +93,160 @@ pub fn exit_code_from_status(status: ExitStatus) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// `pid` must be decimal digits for a non-zero `u32` (never `0`/`-1`, which `kill` treats as groups).
+pub fn parse_pid(pid: &str) -> Option<u32> {
+    let pid = pid.trim();
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse::<u32>().ok().filter(|p| *p != 0)
+}
+
 pub fn is_pid_alive(pid: &str) -> bool {
+    let Some(pid) = parse_pid(pid) else {
+        return false;
+    };
     std::process::Command::new("kill")
-        .args(["-0", pid])
+        .args(["-0", &pid.to_string()])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// First executable named `name` on `PATH`, if any.
+pub fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths).map(|d| d.join(name)).find(|p| {
+        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Nushell double-quoted string literal.
+pub fn nu_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Nushell: set the env record, then run `on_enter` (a POSIX snippet) through `sh`.
+pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_enter: Option<&str>) -> String {
+    let fields: Vec<String> = env.iter().map(|(k, v)| format!("{}: {}", nu_quote(k), nu_quote(v))).collect();
+    let mut out = format!("load-env {{{}}}\n", fields.join(", "));
+    if let Some(hook) = on_enter {
+        out.push_str(&format!("^sh -c {}\n", nu_quote(hook)));
+    }
+    out
+}
+
+/// Nushell: hide each key, then run `on_leave` through `sh` when allowed.
+pub fn render_deactivate_nu<'a>(keys: impl Iterator<Item = &'a String>, on_leave: Option<&str>) -> String {
+    let mut out = String::from("hide-env -i DEN_HOST\n");
+    for k in keys {
+        out.push_str(&format!("hide-env -i {}\n", nu_quote(k)));
+    }
+    if let Some(hook) = on_leave {
+        out.push_str(&format!("^sh -c {}\n", nu_quote(hook)));
+    }
+    out
+}
+
+/// Shell snippet that installs the direnv hook for `shell` (`bash`, `zsh`, `fish`, `nu`).
+pub fn direnv_hook_snippet(shell: &str) -> String {
+    match shell {
+        "fish" => "direnv hook fish | source\n".to_string(),
+        "nu" => concat!(
+            "$env.config = ($env.config | upsert hooks.pre_prompt (\n",
+            "    ($env.config.hooks?.pre_prompt? | default []) | append {||\n",
+            "        if (which direnv | is-empty) { return }\n",
+            "        direnv export json | from json | default {} | load-env\n",
+            "    }\n",
+            "))\n"
+        )
+        .to_string(),
+        other => format!("eval \"$(direnv hook {other})\"\n"),
+    }
+}
+
+/// One dotenv line value: bare when safe, else double-quoted with `\\`, `"`, `$`, backtick and newlines escaped.
+pub fn dotenv_value(v: &str) -> String {
+    let safe = !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b));
+    if safe {
+        return v.to_string();
+    }
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('"');
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn pid_parsing_rejects_zero_negative_and_garbage() {
+        assert_eq!(parse_pid("1234\n"), Some(1234));
+        for bad in ["", "0", "-1", "12 3", "1;ls", "99999999999"] {
+            assert_eq!(parse_pid(bad), None, "{bad}");
+        }
+        assert!(!is_pid_alive("0"));
+    }
+
+    #[test]
+    fn dotenv_values_are_escaped() {
+        assert_eq!(dotenv_value("plain/path-1.2"), "plain/path-1.2");
+        assert_eq!(dotenv_value("a b"), "\"a b\"");
+        assert_eq!(dotenv_value("x#y"), "\"x#y\"");
+        assert_eq!(dotenv_value("$HOME"), "\"\\$HOME\"");
+        assert_eq!(dotenv_value("say \"hi\"\nbye"), "\"say \\\"hi\\\"\\nbye\"");
+        assert_eq!(dotenv_value(""), "\"\"");
+    }
+
+    #[test]
+    fn nu_output_loads_env_and_runs_hooks() {
+        let mut env = BTreeMap::new();
+        env.insert("A".to_string(), "x \"y\"\n".to_string());
+        let out = render_activate_nu(&env, Some("echo hi"));
+        assert_eq!(out, "load-env {\"A\": \"x \\\"y\\\"\\n\"}\n^sh -c \"echo hi\"\n");
+        let keys = vec!["A".to_string()];
+        let out = render_deactivate_nu(keys.iter(), Some("echo bye"));
+        assert!(out.contains("hide-env -i DEN_HOST\n"));
+        assert!(out.contains("hide-env -i \"A\"\n"));
+        assert!(out.ends_with("^sh -c \"echo bye\"\n"));
+        assert!(!out.contains("unset"));
+    }
+
+    #[test]
+    fn hook_snippets_are_shell_specific() {
+        assert_eq!(direnv_hook_snippet("fish"), "direnv hook fish | source\n");
+        assert!(direnv_hook_snippet("nu").contains("pre_prompt"));
+        assert!(!direnv_hook_snippet("nu").contains("eval"));
+        assert_eq!(direnv_hook_snippet("zsh"), "eval \"$(direnv hook zsh)\"\n");
+    }
 }

@@ -93,7 +93,13 @@ pub fn checkout_hub(spec: &str, update: bool) -> Result<PathBuf, String> {
     }
     if update {
         git(&dir, &["fetch", "--quiet", "origin"])?;
-        git(&dir, &["reset", "--quiet", "--hard", "origin/HEAD"])?;
+        if !git(&dir, &["status", "--porcelain"])?.trim().is_empty() {
+            return Err(format!(
+                "hub cache {} has uncommitted changes; commit or discard them before updating",
+                dir.display()
+            ));
+        }
+        git(&dir, &["merge", "--quiet", "--ff-only", "origin/HEAD"])?;
     }
     Ok(dir)
 }
@@ -277,6 +283,11 @@ pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
     validate_name(&name)?;
     let hub_root = checkout_hub(&hub, true)?;
     let dest = hub_root.join(&name);
+    for p in [dest.clone(), dest.join(".den")] {
+        if is_symlink(&p) {
+            return Err(format!("refusing to write through symlink {}", p.display()));
+        }
+    }
     fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
 
     let mut specs = Vec::new();
@@ -472,6 +483,75 @@ mod tests {
         assert!(!files.contains("build.log"));
 
         assert!(!push(Some(&target), &repo).unwrap());
+    }
+
+    fn make_origin_and_cache(label: &str) -> (PathBuf, PathBuf, String) {
+        let base = scratch(label);
+        let origin = base.join("origin");
+        fs::create_dir_all(&origin).unwrap();
+        git_plain(&origin, &["init", "--quiet", "-b", "main"]);
+        git_plain(&origin, &["config", "user.name", "den-test"]);
+        git_plain(&origin, &["config", "user.email", "den-test@example.invalid"]);
+        write(&origin.join("rust/den.toml"), "name = \"rust\"\n");
+        git_plain(&origin, &["add", "-A"]);
+        git_plain(&origin, &["commit", "--quiet", "-m", "one"]);
+        let spec = format!("file://{}", origin.display());
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        (base, origin, spec)
+    }
+
+    #[test]
+    fn checkout_hub_update_refuses_dirty_cache_and_fast_forwards_clean_one() {
+        let _g = crate::manifest::trust_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, origin, spec) = make_origin_and_cache("checkout");
+        let old_home = std::env::var_os("HOME");
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::set_var("HOME", base.join("home")) };
+        let cache = checkout_hub(&spec, true).unwrap();
+
+        write(&origin.join("rust/den.toml"), "name = \"rust\"\npackages = [\"jq\"]\n");
+        git_plain(&origin, &["commit", "--quiet", "-am", "two"]);
+        write(&cache.join("local-note"), "mine\n");
+        git_plain(&cache, &["add", "local-note"]);
+        let err = checkout_hub(&spec, true).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert_eq!(fs::read_to_string(cache.join("local-note")).unwrap(), "mine\n");
+
+        git_plain(&cache, &["reset", "--quiet", "--hard"]);
+        let _ = fs::remove_file(cache.join("local-note"));
+        checkout_hub(&spec, true).unwrap();
+        assert!(fs::read_to_string(cache.join("rust/den.toml")).unwrap().contains("jq"));
+        // SAFETY: still holding ENV_LOCK.
+        unsafe {
+            match old_home {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_refuses_symlinked_destination_entry() {
+        let base = scratch("push-symlink");
+        let hub = base.join("hub");
+        let repo = base.join("repo");
+        fs::create_dir_all(&hub).unwrap();
+        git_plain(&hub, &["init", "--quiet"]);
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, hub.join("rust")).unwrap();
+        write(&repo.join(".den/den.toml"), "name = \"rust\"\n");
+        let err = push(Some(&format!("{}:rust", hub.display())), &repo).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!outside.join("den.toml").exists());
+
+        fs::remove_file(hub.join("rust")).unwrap();
+        fs::create_dir_all(hub.join("rust")).unwrap();
+        std::os::unix::fs::symlink(&outside, hub.join("rust/.den")).unwrap();
+        let err = push(Some(&format!("{}:rust", hub.display())), &repo).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
     }
 
     #[test]
