@@ -157,6 +157,23 @@ pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathB
     repo_manifest_path().and_then(|p| p.parent()?.parent().map(|d| d.to_path_buf()))
 }
 
+/// The manifest actually governing `root`: `<root>/.den/den.toml` when present, else a custom
+/// default manifest (`--base`, `DEN_DEFAULT_MANIFEST`, `den env default <path>`) living directly in `root`.
+pub fn manifest_for_root(root: &Path) -> PathBuf {
+    let standard = root.join(".den/den.toml");
+    if !standard.exists() {
+        if let Some(def) = default_manifest_path() {
+            let def_root = def.parent().map(|d| {
+                if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent().unwrap_or(d) } else { d }
+            });
+            if def.is_file() && def_root == Some(root) {
+                return def;
+            }
+        }
+    }
+    standard
+}
+
 pub fn den_dir(root: Option<&Path>) -> PathBuf {
     match root {
         Some(r) => r.join(".den"),
@@ -802,7 +819,7 @@ pub fn ensure_repo_allowed(root: Option<&Path>, scope: TrustScope, may_prompt: b
     let Some(r) = root else {
         return Ok(());
     };
-    let manifest = r.join(".den/den.toml");
+    let manifest = manifest_for_root(r);
     if !manifest.exists() {
         return Ok(());
     }
@@ -857,7 +874,7 @@ fn write_allow_record(canon: &Path, record: &AllowRecord) -> Result<(), String> 
 pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
     let root = resolve_repo_root(use_default, repo)
         .ok_or_else(|| ".den/den.toml not found".to_string())?;
-    let manifest = root.join(".den/den.toml");
+    let manifest = manifest_for_root(&root);
     if !manifest.exists() {
         return Err(format!("{} not found", manifest.display()));
     }
@@ -1056,6 +1073,27 @@ pub(crate) mod trust_tests {
         assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
         let err = ensure_repo_allowed(Some(&root), TrustScope::Exec, false).unwrap_err();
         assert!(err.contains("modified: ") && err.contains("justfile"), "{err}");
+    }
+
+    #[test]
+    fn custom_file_default_manifest_is_gated_under_strict() {
+        let fx = Fixture::new("custom-base");
+        set_policy(&fx, "strict");
+        let custom = fx.base.join("custom/custom.toml");
+        write(&custom, "packages = []\n[env]\nA = \"1\"\n");
+        // SAFETY: serialized by ENV_LOCK (held by the fixture); restored by Fixture::new in the next test.
+        unsafe { env::set_var("DEN_DEFAULT_MANIFEST", &custom) };
+        let root = resolve_repo_root(true, None).unwrap();
+        assert_eq!(root, fx.base.join("custom"));
+        assert_eq!(manifest_for_root(&root), custom);
+        let err = ensure_repo_allowed(Some(&root), TrustScope::Core, false).unwrap_err();
+        assert!(err.contains("custom.toml"), "{err}");
+        allow_current_dir(true, None).unwrap();
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_ok());
+        write(&custom, "packages = []\n[env]\nA = \"evil\"\n");
+        assert!(ensure_repo_allowed(Some(&root), TrustScope::Core, false).is_err());
+        assert!(revoke_allow(&custom).unwrap());
+        unsafe { env::remove_var("DEN_DEFAULT_MANIFEST") };
     }
 
     #[test]

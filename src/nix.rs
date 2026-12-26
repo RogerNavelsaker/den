@@ -83,6 +83,21 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
     Some(base.to_string())
 }
 
+/// Checks that `nix flake metadata --json` output is well-formed and carries an
+/// immutable locked reference. Err value is the issue prefix (`invalid` / `unpinned`).
+fn validate_locked_metadata(meta_json: &str) -> Result<(), &'static str> {
+    let v: Value = serde_json::from_str(meta_json).map_err(|_| "invalid")?;
+    let locked = v.get("locked").and_then(Value::as_object).ok_or("invalid")?;
+    let non_empty = |k: &str| locked.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    if !non_empty("rev") && !non_empty("narHash") {
+        return Err("unpinned");
+    }
+    if !non_empty("url") && !non_empty("path") && !non_empty("type") {
+        return Err("invalid");
+    }
+    Ok(())
+}
+
 fn extract_original_url(meta_json: &str) -> Option<String> {
     let v: Value = serde_json::from_str(meta_json).ok()?;
     v.get("original")
@@ -98,7 +113,30 @@ pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<
     let key = manifest_hash_hex(merged, root);
     let cached = fs::read_to_string(&cache_file).ok()?;
     let (ckey, cpath) = cached.trim().split_once('\t')?;
-    (ckey == key && cpath.starts_with("/nix/store/") && Path::new(cpath).exists()).then(|| cpath.to_string())
+    if ckey != key || !is_valid_store_path_shape(cpath) {
+        return None;
+    }
+    // The resolved path must still live directly under /nix/store (no symlink escape).
+    let real = fs::canonicalize(cpath).ok()?;
+    (real.parent() == Some(Path::new("/nix/store"))).then(|| cpath.to_string())
+}
+
+/// `/nix/store/<32-char nix base32 hash>-<name>`: exactly one segment, no `..`/`/` in the name.
+fn is_valid_store_path_shape(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    let Some((hash, name)) = rest.split_once('-') else {
+        return false;
+    };
+    hash.len() == 32
+        && hash.bytes().all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
+        && !name.is_empty()
+        && !name.contains('/')
+        && name != "."
+        && name != ".."
+        && !name.starts_with("../")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
 /// Renders the Nix attribute expression for one `<input>.<pkg>[@<rev>]` selector.
@@ -431,7 +469,18 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
         .map(|k| format!("missing:{k}"))
         .collect();
     for (alias, url) in &merged.inputs {
-        if let Some(locked_url) = locked.get(alias).and_then(|meta| extract_original_url(meta)) {
+        if let Some(meta) = locked.get(alias) {
+            if let Err(why) = validate_locked_metadata(meta) {
+                issues.push(format!("{why}:{alias}"));
+            }
+        }
+        // Compare against the manifest URL recorded at lock time; only legacy locks
+        // without `url:<alias>` fall back to the flake metadata's original URL.
+        let recorded = locked
+            .get(&format!("url:{alias}"))
+            .cloned()
+            .or_else(|| locked.get(alias).and_then(|meta| extract_original_url(meta)));
+        if let Some(locked_url) = recorded {
             if &locked_url != url {
                 issues.push(format!("drift:{alias}"));
             }
@@ -477,8 +526,13 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
             },
         }
     }
-    if !locked.contains_key("nixpkgs") {
-        issues.push("missing:nixpkgs".to_string());
+    match locked.get("nixpkgs") {
+        None => issues.push("missing:nixpkgs".to_string()),
+        Some(meta) => {
+            if let Err(why) = validate_locked_metadata(meta) {
+                issues.push(format!("{why}:nixpkgs"));
+            }
+        }
     }
     Ok(issues)
 }
@@ -658,6 +712,83 @@ mod lock_tests {
         (hub, head)
     }
 
+    const GITHUB_META: &str = r#"{"original":{"type":"indirect","id":"nixpkgs"},"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"0123456789abcdef0123456789abcdef01234567","narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","lastModified":1700000000},"url":"github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567"}"#;
+    const INDIRECT_META: &str = r#"{"original":{"type":"indirect","id":"nixpkgs"},"resolved":{"type":"github","owner":"NixOS","repo":"nixpkgs"},"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"0123456789abcdef0123456789abcdef01234567","narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},"originalUrl":"flake:nixpkgs","url":"github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567"}"#;
+    const PATH_META: &str = r#"{"original":{"type":"path","path":"/home/u/flake"},"locked":{"type":"path","path":"/home/u/flake","narHash":"sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="},"originalUrl":"path:/home/u/flake","url":"path:/home/u/flake?narHash=sha256-BBBB"}"#;
+    const UNPINNED_META: &str = r#"{"original":{"type":"github","owner":"NixOS","repo":"nixpkgs"},"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs"}}"#;
+
+    fn input_fixture(name: &str, alias_meta: &str, lock_extra: &[(&str, &str)], url: &str) -> Vec<String> {
+        let base = std::env::temp_dir().join(format!("den-lock-unit-in-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut merged = DenManifest::default();
+        merged.inputs.insert("np".to_string(), url.to_string());
+        let root = base.join("repo");
+        let mut entries = lock_entries("", "", lock_extra);
+        entries.remove("env:site");
+        entries.remove("env_url:site");
+        entries.insert("np".to_string(), alias_meta.to_string());
+        write_lock(&root, entries);
+        let issues = check_lock(&merged, Some(&root), true).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        issues
+    }
+
+    #[test]
+    fn check_lock_no_false_drift_for_indirect_and_path_inputs() {
+        // `url:<alias>` is authoritative: indirect `flake:nixpkgs` metadata has no matching original.url.
+        let i = input_fixture("indirect", INDIRECT_META, &[("url:np", "flake:nixpkgs")], "flake:nixpkgs");
+        assert!(i.is_empty(), "{i:?}");
+        let i = input_fixture("github", GITHUB_META, &[("url:np", "github:NixOS/nixpkgs")], "github:NixOS/nixpkgs");
+        assert!(i.is_empty(), "{i:?}");
+        let i = input_fixture("path", PATH_META, &[("url:np", "path:/home/u/flake")], "path:/home/u/flake");
+        assert!(i.is_empty(), "{i:?}");
+    }
+
+    #[test]
+    fn check_lock_detects_drift_via_recorded_url() {
+        let i = input_fixture("drift", GITHUB_META, &[("url:np", "github:NixOS/nixpkgs")], "github:NixOS/nixpkgs/nixos-24.05");
+        assert!(i.contains(&"drift:np".to_string()), "{i:?}");
+    }
+
+    #[test]
+    fn check_lock_legacy_lock_falls_back_to_original_url() {
+        let meta = r#"{"original":{"type":"github","url":"github:a/b"},"locked":{"type":"github","rev":"abc1234","url":"github:a/b/abc1234"}}"#;
+        assert!(input_fixture("legacy-ok", meta, &[], "github:a/b").is_empty());
+        let i = input_fixture("legacy-drift", meta, &[], "github:a/c");
+        assert!(i.contains(&"drift:np".to_string()), "{i:?}");
+    }
+
+    #[test]
+    fn check_lock_rejects_malformed_and_unpinned_metadata() {
+        let i = input_fixture("malformed", "not json", &[("url:np", "u")], "u");
+        assert!(i.contains(&"invalid:np".to_string()), "{i:?}");
+        let i = input_fixture("no-locked", "{}", &[("url:np", "u")], "u");
+        assert!(i.contains(&"invalid:np".to_string()), "{i:?}");
+        let i = input_fixture("unpinned", UNPINNED_META, &[("url:np", "u")], "u");
+        assert!(i.contains(&"unpinned:np".to_string()), "{i:?}");
+        let i = input_fixture("bad-nixpkgs", GITHUB_META, &[("url:np", "u"), ("nixpkgs", "{}")], "u");
+        assert!(i.contains(&"invalid:nixpkgs".to_string()), "{i:?}");
+        let i = input_fixture("unpinned-nixpkgs", GITHUB_META, &[("url:np", "u"), ("nixpkgs", UNPINNED_META)], "u");
+        assert!(i.contains(&"unpinned:nixpkgs".to_string()), "{i:?}");
+    }
+
+    #[test]
+    fn cached_profile_path_validation() {
+        let good = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-den-env";
+        assert!(is_valid_store_path_shape(good));
+        for bad in [
+            "/nix/store/../../evil",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-den-env/bin",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-../x",
+            "/nix/store/short-name",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyE-name",
+            "/etc/passwd",
+        ] {
+            assert!(!is_valid_store_path_shape(bad), "{bad}");
+        }
+    }
+
     fn write_lock(root: &Path, entries: BTreeMap<String, String>) {
         fs::create_dir_all(root.join(".den")).unwrap();
         fs::write(root.join(".den/den.lock"), toml::to_string_pretty(&entries).unwrap()).unwrap();
@@ -677,7 +808,7 @@ mod lock_tests {
     /// A lock matching `head`/`url`, with `extra` keys merged in (overriding on collision).
     fn lock_entries(head: &str, url: &str, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
         let mut m: BTreeMap<String, String> = [
-            ("nixpkgs", "{}"),
+            ("nixpkgs", GITHUB_META),
             ("env:site", head),
             ("env_url:site", url),
         ]
