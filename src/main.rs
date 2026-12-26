@@ -1,13 +1,15 @@
 mod hub;
 mod manifest;
 mod nix;
+mod search;
 mod shell;
 
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::collections::BTreeMap;
+use std::process::{Command, ExitCode, Stdio};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
@@ -22,6 +24,9 @@ use crate::manifest::{
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
+use crate::search::{
+    multiverse_alias, parse_mvs_search, parse_nix_search, qualified_query, render_json, render_plain, render_table, Hit,
+};
 use crate::shell::{
     exit_code_from_status, format_duration, is_agent_or_ci, shell_quote, worktree_den_host,
 };
@@ -148,8 +153,13 @@ enum Commands {
         #[command(subcommand)]
         action: InputCmd,
     },
-    /// List all allowed den environments.
+    /// List allowed den environments and `[envs]` hub entries as `<hub-alias>.<env>`.
     Envs {
+        /// Only show entries whose path or name contains this text.
+        query: Option<String>,
+        /// Clone or update `[envs]` hubs (needs Core trust; uncached hubs are never cloned otherwise).
+        #[arg(long)]
+        fetch: bool,
         #[arg(long)]
         json: bool,
     },
@@ -322,6 +332,38 @@ fn publish_profile(merged: &DenManifest, root: Option<&Path>, cache: Option<Stri
         Ok(s) => Err((s.code().map_or(1, |c| (c & 0xff) as u8), "cachix push failed".to_string())),
         Err(e) => Err((1, format!("failed to run cachix: {e}"))),
     }
+}
+
+/// Runs `cmd`, returning stdout on success. Stderr is inherited so tool diagnostics still reach the user.
+fn capture_stdout(cmd: &mut Command) -> Option<String> {
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `<alias>.<q>` searches that input (mvs when multiverse, else `nix search <url>`).
+/// A bare query searches the multiverse input via mvs, then falls back to `nix search nixpkgs`.
+fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit>, String> {
+    if let Some((alias, q)) = qualified_query(query, inputs) {
+        let url = &inputs[alias];
+        if search::is_multiverse_url(url) {
+            if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", q, "--json"])) {
+                return parse_mvs_search(&raw, alias);
+            }
+        }
+        let raw = capture_stdout(Command::new("nix").args(["search", url, q, "--json"]))
+            .ok_or_else(|| format!("nix search {url} failed"))?;
+        return parse_nix_search(&raw, alias);
+    }
+    let alias = multiverse_alias(inputs);
+    if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", query, "--json"])) {
+        if let Ok(hits) = parse_mvs_search(&raw, &alias) {
+            return Ok(hits);
+        }
+    }
+    // Fallback results come from nixpkgs, so they are labelled as such rather than with the multiverse alias.
+    let raw = capture_stdout(Command::new("nix").args(["search", "nixpkgs", query, "--json"]))
+        .ok_or("nix search nixpkgs failed")?;
+    parse_nix_search(&raw, "nixpkgs")
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -658,43 +700,21 @@ fn main() -> ExitCode {
                 eprintln!("den: {e}");
                 return ExitCode::from(3);
             }
-            if let Some((alias, q)) = crate::nix::split_pkg_ref(&query) {
-                if let Ok((_, merged, _)) = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref()) {
-                    if let Some(url) = merged.inputs.get(alias) {
-                        let mut nix_cmd = Command::new("nix");
-                        nix_cmd.args(["search", url, q]);
-                        if json {
-                            nix_cmd.arg("--json");
-                        }
-                        return match nix_cmd.status() {
-                            Ok(s) => exit_code_from_status(s),
-                            Err(e) => emit_err(json, &e.to_string(), 1),
-                        };
-                    }
-                }
-            }
-            let mut mvs_cmd = Command::new("mvs");
-            mvs_cmd.args(["query", "search", &query]);
+            let inputs = merged_manifest_strict(cli.use_default, cli.no_default, cli.repo.as_deref())
+                .map(|(_, m, _)| m.inputs)
+                .unwrap_or_default();
+            let hits = match search_hits(&inputs, &query) {
+                Ok(h) => h,
+                Err(e) => return emit_err(json, &e, 1),
+            };
             if json {
-                mvs_cmd.arg("--json");
+                println!("{}", render_json(&hits));
+            } else if std::io::stdout().is_terminal() {
+                print!("{}", render_table(&hits));
+            } else {
+                print!("{}", render_plain(&hits));
             }
-            if let Ok(s) = mvs_cmd.status() {
-                if s.success() {
-                    return ExitCode::SUCCESS;
-                }
-            }
-            let mut nix_cmd = Command::new("nix");
-            nix_cmd.args(["search", "nixpkgs", &query]);
-            if json {
-                nix_cmd.arg("--json");
-            }
-            match nix_cmd.status() {
-                Ok(s) => exit_code_from_status(s),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
+            ExitCode::SUCCESS
         }
         Commands::Edit => {
             let Some(p) = target_path else {
@@ -1077,23 +1097,37 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Commands::Envs { json } => {
+        Commands::Envs { query, fetch, json } => {
             let Some(allow_file) = allow_file_path() else {
                 eprintln!("error: HOME not set");
                 return ExitCode::from(1);
             };
             let content = fs::read_to_string(&allow_file).unwrap_or_default();
-            let envs: Vec<String> = content
+            let local: Vec<String> = content
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| l.split('\t').next().unwrap_or(l).to_string())
+                .filter(|p| query.as_deref().is_none_or(|q| p.contains(q)))
                 .collect();
-            if json {
-                println!("{}", json!({ "schema_version": 1, "environments": envs }));
-            } else {
-                for e in envs {
-                    println!("{e}");
+            let core_ok = core_gate_passes(root.as_deref());
+            let hub_urls = match merged_manifest_no_fetch(cli.use_default, cli.no_default, cli.repo.as_deref()) {
+                Ok((_, m, _)) => m.envs,
+                Err(e) => {
+                    eprintln!("den: [envs] hubs skipped: {e}");
+                    BTreeMap::new()
                 }
+            };
+            let hubs = hub::scan_hub_envs(&hub_urls, core_ok, fetch, query.as_deref());
+            if json {
+                let hub_envs: Vec<_> = hubs
+                    .iter()
+                    .map(|h| json!({ "ref": h.reference(), "hub": h.hub, "name": h.name }))
+                    .collect();
+                println!("{}", json!({ "schema_version": 1, "environments": local, "hub_envs": hub_envs }));
+            } else if std::io::stdout().is_terminal() {
+                print!("{}", hub::render_envs_table(&local, &hubs));
+            } else {
+                print!("{}", hub::render_envs_plain(&local, &hubs));
             }
             ExitCode::SUCCESS
         }
@@ -1802,7 +1836,10 @@ fn main() -> ExitCode {
         }
         Commands::Pull { target, force, allow } => {
             let dest_root = root.clone().unwrap_or_else(|| PathBuf::from("."));
-            let dest = match hub::pull(&target, &dest_root, force) {
+            let envs = merged_manifest_no_fetch(cli.use_default, cli.no_default, cli.repo.as_deref())
+                .map(|(_, m, _)| m.envs)
+                .unwrap_or_default();
+            let dest = match hub::pull(&target, &dest_root, force, &envs) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("den: {e}");
