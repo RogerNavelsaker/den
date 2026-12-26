@@ -24,6 +24,46 @@ pub fn qualified_query<'a>(query: &'a str, inputs: &BTreeMap<String, String>) ->
     inputs.contains_key(alias).then_some((alias, q))
 }
 
+/// `nix` system double for this host, used for multiverse attribute paths.
+pub fn system_attr() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = if std::env::consts::OS == "macos" { "darwin" } else { std::env::consts::OS };
+    format!("{arch}-{os}")
+}
+
+/// Drops `@rev` / `^output` selectors from a package ref.
+pub fn strip_pkg_selector(p: &str) -> &str {
+    let p = p.split('^').next().unwrap_or(p);
+    p.split('@').next().unwrap_or(p)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PkgInfo {
+    pub version: String,
+    pub outputs: Vec<String>,
+    pub description: String,
+    pub homepage: Vec<String>,
+}
+
+/// Parses `{ version, outputs, meta: { description, homepage } }`; `homepage` may be a string or an array.
+pub fn parse_pkg_info(json_text: &str) -> Result<PkgInfo, String> {
+    let v: Value = serde_json::from_str(json_text).map_err(|e| format!("unparseable package metadata: {e}"))?;
+    let meta = v.get("meta").unwrap_or(&Value::Null);
+    let strings = |x: Option<&Value>| -> Vec<String> {
+        match x {
+            Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+            Some(Value::Array(a)) => a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    Ok(PkgInfo {
+        version: str_field(&v, "version"),
+        outputs: strings(v.get("outputs")),
+        description: str_field(meta, "description"),
+        homepage: strings(meta.get("homepage")),
+    })
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Hit {
     pub alias: String,
@@ -148,6 +188,24 @@ pub fn render_table(hits: &[Hit]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pkg_info_accepts_string_or_array_homepage() {
+        let a = parse_pkg_info(r#"{"version":"1.2","outputs":["out","dev"],"meta":{"description":"d","homepage":"https://x"}}"#).unwrap();
+        assert_eq!(a.outputs, ["out", "dev"]);
+        assert_eq!(a.homepage, ["https://x"]);
+        let b = parse_pkg_info(r#"{"meta":{"homepage":["https://a","https://b"]}}"#).unwrap();
+        assert_eq!(b.homepage, ["https://a", "https://b"]);
+        assert_eq!(b.version, "");
+        assert!(parse_pkg_info("nope").is_err());
+    }
+
+    #[test]
+    fn selectors_are_stripped() {
+        assert_eq!(strip_pkg_selector("nx.hello@abc1234"), "nx.hello");
+        assert_eq!(strip_pkg_selector("nx.openssl^dev"), "nx.openssl");
+        assert_eq!(strip_pkg_selector("nx.openssl@abc^dev"), "nx.openssl");
+    }
 
     #[test]
     fn mvs_hits_become_alias_refs() {
