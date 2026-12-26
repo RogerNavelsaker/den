@@ -161,9 +161,19 @@ pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_e
     out
 }
 
+/// `path` with every entry equal to `added` removed; `None` when nothing needs changing.
+pub fn path_without_added(path: Option<&str>, added: Option<&str>) -> Option<String> {
+    let (path, added) = (path?, added.filter(|a| !a.is_empty())?);
+    path.split(':').any(|p| p == added).then(|| path.split(':').filter(|p| *p != added).collect::<Vec<_>>().join(":"))
+}
+
 /// Nushell: hide each key, then run `on_leave` through `sh` when allowed.
-pub fn render_deactivate_nu<'a>(keys: impl Iterator<Item = &'a String>, on_leave: Option<&str>) -> String {
-    let mut out = String::from("hide-env -i DEN_HOST\n");
+pub fn render_deactivate_nu<'a>(keys: impl Iterator<Item = &'a String>, restored_path: Option<&str>, on_leave: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(p) = restored_path {
+        out.push_str(&format!("load-env {{\"PATH\": ({} | split row (char esep))}}\n", nu_quote(p)));
+    }
+    out.push_str("hide-env -i DEN_PATH_ADDED\nhide-env -i DEN_HOST\n");
     for k in keys {
         out.push_str(&format!("hide-env -i {}\n", nu_quote(k)));
     }
@@ -248,11 +258,25 @@ mod tests {
         let out = render_activate_nu(&env, Some("echo hi"));
         assert_eq!(out, "load-env {\"A\": \"x \\\"y\\\"\\n\"}\n^sh -c \"echo hi\"\n");
         let keys = vec!["A".to_string()];
-        let out = render_deactivate_nu(keys.iter(), Some("echo bye"));
+        let out = render_deactivate_nu(keys.iter(), None, Some("echo bye"));
         assert!(out.contains("hide-env -i DEN_HOST\n"));
         assert!(out.contains("hide-env -i \"A\"\n"));
         assert!(out.ends_with("^sh -c \"echo bye\"\n"));
         assert!(!out.contains("unset"));
+    }
+
+    #[test]
+    fn path_without_added_strips_only_the_added_entry() {
+        assert_eq!(path_without_added(Some("/s/bin:/usr/bin"), Some("/s/bin")).as_deref(), Some("/usr/bin"));
+        assert_eq!(path_without_added(Some("/usr/bin"), Some("/s/bin")), None);
+        assert_eq!(path_without_added(Some("/s/bin:/usr/bin"), None), None);
+    }
+
+    #[test]
+    fn nu_deactivate_restores_path() {
+        let out = render_deactivate_nu(std::iter::empty(), Some("/usr/bin"), None);
+        assert!(out.starts_with("load-env {\"PATH\": (\"/usr/bin\" | split row (char esep))}\n"));
+        assert!(out.contains("hide-env -i DEN_PATH_ADDED\n"));
     }
 
     #[test]

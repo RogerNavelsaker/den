@@ -207,10 +207,12 @@ fn empty_editor_falls_back_to_vi() {
     fs::create_dir_all(&bin).unwrap();
     let marker = sb.base.join("vi-ran");
     let vi = bin.join("vi");
-    fs::write(&vi, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    fs::write(&vi, format!("#!/bin/sh\n: > {}\n", marker.display())).unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&vi, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:/usr/bin:/bin", bin.display());
+    // Hermetic PATH: only the temp bin dir, holding the fake `vi` and a `sh` link (den runs the editor via `sh -c`).
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    let path = bin.display().to_string();
     let out = sb.cmd(&["env", "edit"]).env("EDITOR", "").env("PATH", path).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(Path::new(&marker).exists());

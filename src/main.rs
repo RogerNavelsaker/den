@@ -60,7 +60,7 @@ enum ExportFormat {
 #[command(name = "den", version, about = "Flox-style stacked Nix + direnv developer environment CLI")]
 struct Cli {
     /// Target the global base den (~/.den/den.toml) instead of the repo den.
-    #[arg(short = 'B', short_alias = 'D', long = "base", alias = "default", global = true)]
+    #[arg(short = 'B', short_alias = 'D', long = "base", alias = "default", global = true, conflicts_with = "no_base")]
     base: bool,
     /// Do not stack the global base den.
     #[arg(long = "no-base", alias = "no-default", global = true)]
@@ -1232,7 +1232,7 @@ fn main() -> ExitCode {
                     }
                 };
                 let trusted = core_trusted(root.as_deref());
-                match lock_inputs(&merged, root.as_deref()) {
+                match lock_inputs(&merged, root.as_deref(), true) {
                     Ok((lock_path, count)) => {
                         if let Err(e) = refresh_allow_after_lock(root.as_deref(), trusted, &lock_path) {
                             return emit_err(json, &e.to_string(), 1);
@@ -1294,7 +1294,7 @@ fn main() -> ExitCode {
                     };
                 }
                 let trusted = core_trusted(root.as_deref());
-                match lock_inputs(&merged, root.as_deref()) {
+                match lock_inputs(&merged, root.as_deref(), false) {
                     Ok((lock_path, count)) => {
                         if let Err(e) = refresh_allow_after_lock(root.as_deref(), trusted, &lock_path) {
                             return emit_err(json, &e, 1);
@@ -1375,9 +1375,17 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
+            let restored_path = shell::path_without_added(
+                std::env::var("PATH").ok().as_deref(),
+                std::env::var("DEN_PATH_ADDED").ok().as_deref(),
+            );
             match shell {
-                ShellKind::Nu => print!("{}", shell::render_deactivate_nu(merged.env.keys(), on_leave)),
+                ShellKind::Nu => print!("{}", shell::render_deactivate_nu(merged.env.keys(), restored_path.as_deref(), on_leave)),
                 ShellKind::Fish => {
+                    if let Some(p) = &restored_path {
+                        println!("set -gx PATH {};", p.split(':').map(shell_quote).collect::<Vec<_>>().join(" "));
+                    }
+                    println!("set -e DEN_PATH_ADDED;");
                     println!("set -e DEN_HOST;");
                     for k in merged.env.keys() {
                         println!("set -e {k};");
@@ -1387,6 +1395,10 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
+                    if let Some(p) = &restored_path {
+                        println!("export PATH={}", shell_quote(p));
+                    }
+                    println!("unset DEN_PATH_ADDED");
                     println!("unset DEN_HOST");
                     for k in merged.env.keys() {
                         println!("unset {k}");
