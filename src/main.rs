@@ -20,7 +20,7 @@ use crate::manifest::{
     DenManifest, MergedManifest, Provenance, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
     ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
-    record_allow, revoke_allow, TrustScope,
+    record_allow, revoke_allow, validate_repo_arg, TrustScope,
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
 use crate::nix::{build_profile, check_lock, lock_inputs, read_cached_profile, try_acquire_build_lock};
@@ -50,10 +50,16 @@ impl ShellKind {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ExportFormat {
+    Dotenv,
+    Json,
+}
+
 #[derive(Parser)]
 #[command(name = "den", version, about = "Flox-style stacked Nix + direnv developer environment CLI")]
 struct Cli {
-    /// Target the global base den (~/.config/den/den.toml) instead of the repo den.
+    /// Target the global base den (~/.den/den.toml) instead of the repo den.
     #[arg(short = 'B', short_alias = 'D', long = "base", alias = "default", global = true)]
     base: bool,
     /// Do not stack the global base den.
@@ -174,9 +180,9 @@ enum EnvCmd {
     },
     /// Export the stacked environment as dotenv or json.
     Export {
-        /// Output format: dotenv or json.
-        #[arg(default_value = "dotenv")]
-        format: String,
+        /// Output format (the global --json forces json).
+        #[arg(value_enum, default_value = "dotenv")]
+        format: ExportFormat,
     },
     /// Build the stacked Nix profile and link ./result (or --out).
     Build {
@@ -380,7 +386,8 @@ fn capture_stdout(cmd: &mut Command) -> Option<String> {
 }
 
 /// `<alias>.<q>` searches that input (mvs when multiverse, else `nix search <url>`).
-/// A bare query searches the multiverse input via mvs, then falls back to `nix search nixpkgs`.
+/// A bare query searches the configured multiverse input via mvs, then a configured `nixpkgs` input.
+/// Only refs for configured `[inputs]` are advertised, since `den pkg add` rejects anything else.
 fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit>, String> {
     if let Some((alias, q)) = qualified_query(query, inputs) {
         let url = &inputs[alias];
@@ -393,16 +400,33 @@ fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit
             .ok_or_else(|| format!("nix search {url} failed"))?;
         return parse_nix_search(&raw, alias);
     }
-    let alias = multiverse_alias(inputs);
-    if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", query, "--json"])) {
-        if let Ok(hits) = parse_mvs_search(&raw, &alias) {
-            return Ok(hits);
+    if inputs.values().any(|u| search::is_multiverse_url(u)) {
+        let alias = multiverse_alias(inputs);
+        if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", query, "--json"])) {
+            if let Ok(hits) = parse_mvs_search(&raw, &alias) {
+                return Ok(hits);
+            }
         }
     }
-    // Fallback results come from nixpkgs, so they are labelled as such rather than with the multiverse alias.
-    let raw = capture_stdout(Command::new("nix").args(["search", "nixpkgs", query, "--json"]))
-        .ok_or("nix search nixpkgs failed")?;
-    parse_nix_search(&raw, "nixpkgs")
+    if let Some(url) = inputs.get("nixpkgs") {
+        let raw = capture_stdout(Command::new("nix").args(["search", url, query, "--json"]))
+            .ok_or("nix search nixpkgs failed")?;
+        return parse_nix_search(&raw, "nixpkgs");
+    }
+    Err(format!(
+        "no configured input can search '{query}'; add one with 'den input add' or use '<alias>.<query>'"
+    ))
+}
+
+/// Prints search hits as json, a table (TTY), or one ref per line.
+fn print_hits(hits: &[Hit], json: bool) {
+    if json {
+        println!("{}", render_json(hits));
+    } else if std::io::stdout().is_terminal() {
+        print!("{}", render_table(hits));
+    } else {
+        print!("{}", render_plain(hits));
+    }
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -485,6 +509,27 @@ fn envrc_for_manifest(manifest: &Path) -> Option<PathBuf> {
     dir.parent().map(|r| r.join(".envrc"))
 }
 
+/// `--locked` applies only to commands that evaluate, build, activate, run, export, publish, or containerize
+/// the environment; lock/trust/init/doctor/edit/default/gc/shell-integration commands must stay usable.
+fn command_needs_lock(c: &Domain) -> bool {
+    match c {
+        Domain::Env { cmd } => matches!(
+            cmd,
+            EnvCmd::Activate { .. }
+                | EnvCmd::Reload
+                | EnvCmd::Shell
+                | EnvCmd::Exec { .. }
+                | EnvCmd::Export { .. }
+                | EnvCmd::Build { .. }
+                | EnvCmd::Publish { .. }
+                | EnvCmd::Containerize { .. }
+        ),
+        Domain::Svc { cmd } => matches!(cmd, SvcCmd::Up),
+        Domain::Task { cmd } => matches!(cmd, TaskCmd::Run { .. }),
+        _ => false,
+    }
+}
+
 /// Whether the Core gate passes for `root`; the same check the gated commands use.
 fn core_gate_passes(root: Option<&Path>) -> bool {
     ensure_repo_allowed(root, TrustScope::Core, false).is_ok()
@@ -510,32 +555,28 @@ fn main() -> ExitCode {
     let green = |s: &str| if use_color { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
     let yellow = |s: &str| if use_color { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
 
+    if !cli.base {
+        if let Err(e) = validate_repo_arg(cli.repo.as_deref()) {
+            return emit_err(cli.json, &e, 1);
+        }
+    }
     let root = resolve_repo_root(cli.base, cli.repo.as_deref());
     let target_path = target_manifest_path(cli.base, cli.repo.as_deref());
 
-    if cli.locked {
+    let json = cli.json;
+    if cli.locked && command_needs_lock(&cli.command) {
         let trusted = core_gate_passes(root.as_deref());
         let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), trusted) {
             Ok(v) => v,
-            Err(e) => {
-                eprintln!("den: --locked failed: {e}");
-                return ExitCode::from(1);
-            }
+            Err(e) => return emit_err(json, &format!("--locked failed: {e}"), 1),
         };
         match check_lock(&merged, root.as_deref(), trusted) {
             Ok(issues) if issues.is_empty() => {}
-            Ok(issues) => {
-                eprintln!("den: --locked failed: {}", issues.join(", "));
-                return ExitCode::from(1);
-            }
-            Err(e) => {
-                eprintln!("den: --locked failed: {e}");
-                return ExitCode::from(1);
-            }
+            Ok(issues) => return emit_err(json, &format!("--locked failed: {}", issues.join(", ")), 1),
+            Err(e) => return emit_err(json, &format!("--locked failed: {e}"), 1),
         }
     }
 
-    let json = cli.json;
     match cli.command {
         Domain::Env { cmd: EnvCmd::Init } => {
             let base_dir = den_dir(root.as_deref());
@@ -558,8 +599,10 @@ fn main() -> ExitCode {
                     eprintln!("error writing {}: {e}", manifest.display());
                     return ExitCode::from(1);
                 }
-                println!("{} {}", green("created"), manifest.display());
-            } else {
+                if !cli.quiet {
+                    println!("{} {}", green("created"), manifest.display());
+                }
+            } else if !cli.quiet {
                 println!("{} exists; review and run 'den trust allow'", manifest.display());
             }
             let envrc = root.as_deref().unwrap_or_else(|| Path::new(".")).join(".envrc");
@@ -568,15 +611,16 @@ fn main() -> ExitCode {
                 if let Err(e) = fs::write(&envrc, "eval \"$(den env activate --if-allowed --async)\"\n") {
                     eprintln!("den: warning: {}: {e}", envrc.display());
                 } else {
-                    println!("{} {}", green("created"), envrc.display());
+                    if !cli.quiet {
+                        println!("{} {}", green("created"), envrc.display());
+                    }
                 }
-            } else {
+            } else if !cli.quiet {
                 println!("{} exists; review and run 'direnv allow'", envrc.display());
             }
             if manifest_created {
                 if let Err(e) = record_allow(&manifest) {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             }
             if envrc_created && envrc.exists() {
@@ -598,14 +642,13 @@ fn main() -> ExitCode {
                 }
                 if json {
                     println!("{}", json!({ "schema_version": 1, "allowed": p.display().to_string() }));
-                } else {
+                } else if !cli.quiet {
                     println!("{} {}", green("allowed"), p.display());
                 }
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
+                emit_err(json, &e.to_string(), 1)
             }
         },
         Domain::Trust { cmd: TrustCmd::Revoke } => {
@@ -613,23 +656,33 @@ fn main() -> ExitCode {
                 eprintln!("error: no target den.toml");
                 return ExitCode::from(1);
             };
-            if let Err(e) = revoke_allow(&manifest) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
+            let removed = match revoke_allow(&manifest) {
+                Ok(r) => r,
+                Err(e) => return emit_err(json, &e.to_string(), 1),
+            };
             let envrc = envrc_for_manifest(&manifest);
             if let Some(ref e) = envrc {
                 if e.exists() {
                     let _ = Command::new("direnv").arg("deny").arg(e).output();
                 }
             }
-            println!("{} {}", yellow("revoked"), manifest.display());
+            if json {
+                println!(
+                    "{}",
+                    json!({ "schema_version": 1, "revoked": removed, "path": manifest.display().to_string() })
+                );
+            } else if !cli.quiet {
+                if removed {
+                    println!("{} {}", yellow("revoked"), manifest.display());
+                } else {
+                    println!("{} was not allowed; nothing to revoke", manifest.display());
+                }
+            }
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Reload } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let cache_file = den_dir(root.as_deref()).join(".cache");
             if cache_file.exists() {
@@ -641,18 +694,18 @@ fn main() -> ExitCode {
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => {
-                    println!("{} {}", green("reloaded"), sp.as_deref().unwrap_or("empty profile"));
+                    if !cli.quiet {
+                        println!("{} {}", green("reloaded"), sp.as_deref().unwrap_or("empty profile"));
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    ExitCode::from(2)
+                    emit_err(json, &e.to_string(), 2)
                 }
             }
         }
@@ -667,7 +720,9 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            println!("{} {} gc-root and cache", green("removed"), base_dir.display());
+            if !cli.quiet {
+                println!("{} {} gc-root and cache", green("removed"), base_dir.display());
+            }
             if store {
                 match Command::new("nix").args(["store", "gc"]).status() {
                     Ok(s) => return exit_code_from_status(s),
@@ -681,74 +736,82 @@ fn main() -> ExitCode {
         }
         Domain::Pkg { cmd: PkgCmd::Show { package } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
-            let attr = if let Some((alias, name)) = crate::nix::split_pkg_ref(&package) {
-                if let Ok((_, merged, _)) = merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
-                    if let Some(url) = merged.inputs.get(alias) {
-                        format!("{url}#{name}")
+            let base = search::strip_pkg_selector(&package);
+            let attr = match crate::nix::split_pkg_ref(base) {
+                Some((alias, name)) => {
+                    let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
+                        Ok((_, m, _)) => m.inputs,
+                        Err(e) => return emit_err(json, &e, 1),
+                    };
+                    let Some(url) = inputs.get(alias) else {
+                        return emit_err(json, &format!("unknown input '{alias}' in '{package}'; see 'den input list'"), 1);
+                    };
+                    if search::is_multiverse_url(url) {
+                        format!("{url}#multiverse.{}.tip.{name}", search::system_attr())
                     } else {
-                        format!("nixpkgs#{name}")
+                        format!("{url}#{name}")
                     }
-                } else {
-                    format!("nixpkgs#{name}")
                 }
-            } else {
-                format!("nixpkgs#{package}")
+                None => format!("nixpkgs#{base}"),
             };
-            let mut cmd = Command::new("nix");
-            cmd.args(["eval", "--json", &format!("{attr}.meta")]);
-            if !json {
-                let out = cmd.output();
-                match out {
-                    Ok(o) if o.status.success() => {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
-                            let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("");
-                            let hp = v.get("homepage").and_then(|h| h.as_str()).unwrap_or("");
-                            println!("{}", bold(&package));
-                            if !desc.is_empty() {
-                                println!("  description: {desc}");
-                            }
-                            if !hp.is_empty() {
-                                println!("  homepage   : {hp}");
-                            }
-                        }
-                        return ExitCode::SUCCESS;
-                    }
-                    Ok(o) => {
-                        eprintln!("den: {}", String::from_utf8_lossy(&o.stderr).trim());
-                        return ExitCode::from(1);
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::from(1);
-                    }
+            let apply = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; meta = p.meta or {}; }";
+            let out = match Command::new("nix").args(["eval", "--json", "--apply", apply, &attr]).output() {
+                Ok(o) => o,
+                Err(e) => return emit_err(json, &e.to_string(), 1),
+            };
+            if !out.status.success() {
+                return emit_err(json, String::from_utf8_lossy(&out.stderr).trim(), 1);
+            }
+            let info = match search::parse_pkg_info(&String::from_utf8_lossy(&out.stdout)) {
+                Ok(i) => i,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "schema_version": 1,
+                        "package": package,
+                        "version": info.version,
+                        "outputs": info.outputs,
+                        "description": info.description,
+                        "homepage": info.homepage,
+                    })
+                );
+            } else {
+                println!("{}", bold(&package));
+                if !info.version.is_empty() {
+                    println!("  version    : {}", info.version);
+                }
+                if !info.outputs.is_empty() {
+                    println!("  outputs    : {}", info.outputs.join(", "));
+                }
+                if !info.description.is_empty() {
+                    println!("  description: {}", info.description);
+                }
+                if !info.homepage.is_empty() {
+                    println!("  homepage   : {}", info.homepage.join(", "));
                 }
             }
-            match cmd.status() {
-                Ok(s) => exit_code_from_status(s),
-                Err(e) => emit_err(json, &e.to_string(), 1),
-            }
+            ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Shell } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let host = worktree_den_host(root.as_deref());
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -756,29 +819,21 @@ fn main() -> ExitCode {
             match Command::new(&shell).envs(&env_map).status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Pkg { cmd: PkgCmd::Search { query } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
-            let inputs = merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref())
-                .map(|(_, m, _)| m.inputs)
-                .unwrap_or_default();
-            let hits = match search_hits(&inputs, &query) {
-                Ok(h) => h,
+            let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
+                Ok((_, m, _)) => m.inputs,
                 Err(e) => return emit_err(json, &e, 1),
             };
-            if json {
-                println!("{}", render_json(&hits));
-            } else if std::io::stdout().is_terminal() {
-                print!("{}", render_table(&hits));
-            } else {
-                print!("{}", render_plain(&hits));
+            match search_hits(&inputs, &query) {
+                Ok(hits) => print_hits(&hits, json),
+                Err(e) => return emit_err(json, &e, 1),
             }
             ExitCode::SUCCESS
         }
@@ -787,7 +842,7 @@ fn main() -> ExitCode {
                 eprintln!("error: no target den.toml");
                 return ExitCode::from(1);
             };
-            let editor = env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+            let editor = env::var("EDITOR").ok().filter(|e| !e.trim().is_empty()).unwrap_or_else(|| "vi".to_string());
             let status = Command::new("sh")
                 .arg("-c")
                 .arg(format!("{editor} \"$1\""))
@@ -799,8 +854,7 @@ fn main() -> ExitCode {
                 Ok(s) if s.success() => ExitCode::SUCCESS,
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -815,15 +869,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Shell { cmd: ShellCmd::Hook { shell } } => {
-            println!("eval \"$({} hook {})\"", "direnv", shell.as_str());
+            print!("{}", shell::direnv_hook_snippet(shell.as_str()));
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Status } => {
             let (sources, merged, prov) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let cached = read_cached_profile(&merged, root.as_deref());
@@ -880,8 +933,7 @@ fn main() -> ExitCode {
             let (sources, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let host = worktree_den_host(root.as_deref());
@@ -940,8 +992,7 @@ fn main() -> ExitCode {
                         if fs::read_to_string(&lock_path).ok().as_deref().map(str::trim) == Some(&std::process::id().to_string()) {
                             let _ = fs::remove_file(lock_path);
                         }
-                        eprintln!("den: {e}");
-                        return ExitCode::from(2);
+                        return emit_err(json, &e.to_string(), 2);
                     }
                 };
                 let lock_path = den_dir(root.as_deref()).join("build.lock");
@@ -966,7 +1017,7 @@ fn main() -> ExitCode {
             if json {
                 println!("{}", json!({ "schema_version": 1, "env": env_map }));
             } else if matches!(shell, ShellKind::Nu) {
-                println!("{}", serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string()));
+                print!("{}", shell::render_activate_nu(&env_map, merged.hooks.on_enter.as_deref()));
             } else if matches!(shell, ShellKind::Fish) {
                 for (k, v) in &env_map {
                     println!("set -gx {k} {};", shell_quote(v));
@@ -986,24 +1037,19 @@ fn main() -> ExitCode {
         }
         Domain::Pkg { cmd: PkgCmd::Add { package, search } } => {
             if search {
-                let mut mvs_cmd = Command::new("mvs");
-                mvs_cmd.args(["query", "search", &package]);
-                if json {
-                    mvs_cmd.arg("--json");
+                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                    return emit_err(json, &e.to_string(), 3);
                 }
-                if let Ok(s) = mvs_cmd.status() {
-                    if s.success() {
-                        return ExitCode::SUCCESS;
+                let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
+                    Ok((_, m, _)) => m.inputs,
+                    Err(e) => return emit_err(json, &e, 1),
+                };
+                return match search_hits(&inputs, &package) {
+                    Ok(hits) => {
+                        print_hits(&hits, json);
+                        ExitCode::SUCCESS
                     }
-                }
-                let mut nix_cmd = Command::new("nix");
-                nix_cmd.args(["search", "nixpkgs", &package]);
-                if json {
-                    nix_cmd.arg("--json");
-                }
-                return match nix_cmd.status() {
-                    Ok(s) => exit_code_from_status(s),
-                    Err(e) => emit_err(json, &e.to_string(), 1),
+                    Err(e) => emit_err(json, &e, 1),
                 };
             }
             if !package.contains('.') && !package.contains(':') {
@@ -1027,6 +1073,7 @@ fn main() -> ExitCode {
                             "{}",
                             json!({ "schema_version": 1, "package": package, "added": added, "path": p.display().to_string() })
                         );
+                    } else if cli.quiet {
                     } else if added {
                         println!("{} {package} to {}", green("added"), p.display());
                     } else {
@@ -1035,8 +1082,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -1049,8 +1095,7 @@ fn main() -> ExitCode {
             match remove_package_preserving_comments(&p, &package) {
                 Ok(removed) => {
                     if let Err(e) = refresh_allow_after_cli_edit(&p, trusted) {
-                        eprintln!("error: {e}");
-                        return ExitCode::from(1);
+                        return emit_err(json, &e.to_string(), 1);
                     }
                     if json {
                         println!(
@@ -1058,7 +1103,9 @@ fn main() -> ExitCode {
                             json!({ "schema_version": 1, "package": package, "removed": removed, "path": p.display().to_string() })
                         );
                     } else if removed {
-                        println!("{} {package} from {}", green("removed"), p.display());
+                        if !cli.quiet {
+                            println!("{} {package} from {}", green("removed"), p.display());
+                        }
                     } else {
                         eprintln!("{package} not found in {}", p.display());
                         return ExitCode::from(1);
@@ -1066,8 +1113,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -1079,14 +1125,14 @@ fn main() -> ExitCode {
                 };
                 let trusted = was_trusted(&p);
                 if let Err(e) = add_input_preserving_comments(&p, &alias, &url) {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
                 if let Err(e) = refresh_allow_after_cli_edit(&p, trusted) {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
-                println!("{} input {alias} = {url} in {}", green("added"), p.display());
+                if !cli.quiet {
+                    println!("{} input {alias} = {url} in {}", green("added"), p.display());
+                }
                 ExitCode::SUCCESS
             }
             InputCmd::Remove { alias } => {
@@ -1098,10 +1144,11 @@ fn main() -> ExitCode {
                 match remove_input_preserving_comments(&p, &alias) {
                     Ok(true) => {
                         if let Err(e) = refresh_allow_after_cli_edit(&p, trusted) {
-                            eprintln!("error: {e}");
-                            return ExitCode::from(1);
+                            return emit_err(json, &e.to_string(), 1);
                         }
-                        println!("{} input {alias} from {}", green("removed"), p.display());
+                        if !cli.quiet {
+                            println!("{} input {alias} from {}", green("removed"), p.display());
+                        }
                         ExitCode::SUCCESS
                     }
                     Ok(false) => {
@@ -1109,36 +1156,33 @@ fn main() -> ExitCode {
                         ExitCode::from(1)
                     }
                     Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::from(1)
+                        emit_err(json, &e.to_string(), 1)
                     }
                 }
             }
             InputCmd::Update => {
                 if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(3);
+                    return emit_err(json, &e.to_string(), 3);
                 }
                 let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("den: {e}");
-                        return ExitCode::from(1);
+                        return emit_err(json, &e.to_string(), 1);
                     }
                 };
                 let trusted = core_trusted(root.as_deref());
                 match lock_inputs(&merged, root.as_deref()) {
                     Ok((lock_path, count)) => {
                         if let Err(e) = refresh_allow_after_lock(root.as_deref(), trusted, &lock_path) {
-                            eprintln!("den: {e}");
-                            return ExitCode::from(1);
+                            return emit_err(json, &e.to_string(), 1);
                         }
-                        println!("{} {} ({count} inputs)", green("updated"), lock_path.display());
+                        if !cli.quiet {
+                            println!("{} {} ({count} inputs)", green("updated"), lock_path.display());
+                        }
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
-                        eprintln!("den: {e}");
-                        ExitCode::from(1)
+                        emit_err(json, &e.to_string(), 1)
                     }
                 }
             }
@@ -1199,7 +1243,7 @@ fn main() -> ExitCode {
                                 "{}",
                                 json!({ "schema_version": 1, "lock_file": lock_path.display().to_string(), "inputs": count })
                             );
-                        } else {
+                        } else if !cli.quiet {
                             println!("{} {} ({count} inputs)", green("wrote"), lock_path.display());
                         }
                         ExitCode::SUCCESS
@@ -1256,26 +1300,39 @@ fn main() -> ExitCode {
             let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
-            if matches!(shell, ShellKind::Fish) {
-                println!("set -e DEN_HOST;");
-                for k in merged.env.keys() {
-                    println!("set -e {k};");
+            // Env unsets always run; on_leave is code, so it needs Core trust.
+            let on_leave = match merged.hooks.on_leave.as_deref() {
+                Some(hook) => match ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                    Ok(()) => Some(hook),
+                    Err(e) => {
+                        eprintln!("den: on_leave hook suppressed: {e}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            match shell {
+                ShellKind::Nu => print!("{}", shell::render_deactivate_nu(merged.env.keys(), on_leave)),
+                ShellKind::Fish => {
+                    println!("set -e DEN_HOST;");
+                    for k in merged.env.keys() {
+                        println!("set -e {k};");
+                    }
+                    if let Some(hook) = on_leave {
+                        println!("{hook}");
+                    }
                 }
-            } else {
-                println!("unset DEN_HOST");
-                for k in merged.env.keys() {
-                    println!("unset {k}");
-                }
-            }
-            // Env unsets above always run; on_leave is code, so it needs Core trust.
-            if let Some(ref hook) = merged.hooks.on_leave {
-                match ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                    Ok(()) => println!("{hook}"),
-                    Err(e) => eprintln!("den: on_leave hook suppressed: {e}"),
+                _ => {
+                    println!("unset DEN_HOST");
+                    for k in merged.env.keys() {
+                        println!("unset {k}");
+                    }
+                    if let Some(hook) = on_leave {
+                        println!("{hook}");
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -1288,22 +1345,19 @@ fn main() -> ExitCode {
                 TrustScope::Core
             };
             if let Err(e) = ensure_repo_allowed(root.as_deref(), scope, true) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let host = worktree_den_host(root.as_deref());
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1326,8 +1380,7 @@ fn main() -> ExitCode {
             match c.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -1339,8 +1392,7 @@ fn main() -> ExitCode {
                     return match Command::new("tail").arg("-f").arg(&log_path).status() {
                         Ok(s) => exit_code_from_status(s),
                         Err(e) => {
-                            eprintln!("error: {e}");
-                            ExitCode::from(1)
+                            emit_err(json, &e.to_string(), 1)
                         }
                     };
                 }
@@ -1368,21 +1420,18 @@ fn main() -> ExitCode {
             match pc.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Task { cmd: TaskCmd::Run { ref name, ref args } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1390,8 +1439,7 @@ fn main() -> ExitCode {
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1408,8 +1456,7 @@ fn main() -> ExitCode {
                 {
                     Ok(s) => exit_code_from_status(s),
                     Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::from(1)
+                        emit_err(json, &e.to_string(), 1)
                     }
                 };
             }
@@ -1425,21 +1472,18 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Svc { cmd: SvcCmd::Up } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1447,8 +1491,7 @@ fn main() -> ExitCode {
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1462,8 +1505,7 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -1482,8 +1524,7 @@ fn main() -> ExitCode {
         }
         Domain::Svc { cmd: SvcCmd::Down } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
@@ -1495,19 +1536,12 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Env { cmd: EnvCmd::Doctor } => {
-            let has_bin = |b: &str| {
-                Command::new("which")
-                    .arg(b)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-            };
+            let has_bin = |b: &str| shell::find_in_path(b).is_some();
             let nix_ok = Command::new("nix")
                 .arg("--version")
                 .output()
@@ -1538,7 +1572,9 @@ fn main() -> ExitCode {
             });
             let uses_services = manifest.as_ref().is_some_and(|m| !m.services.is_empty())
                 || base.join(".den/process-compose.yaml").exists();
-            let uses_just = base.join("justfile").exists() || base.join("Justfile").exists();
+            let uses_just = base.join("justfile").exists()
+                || base.join("Justfile").exists()
+                || den_dir(root.as_deref()).join("justfile").exists();
             let uses_secretspec = base.join(".den/secretspec.toml").exists();
             let envrc_uses_instant = fs::read_to_string(base.join(".envrc")).is_ok_and(|s| s.contains("direnv-instant"));
 
@@ -1680,18 +1716,16 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            if nix_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+            if checks.iter().any(|c| c.required && !c.ok) { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         Domain::Svc { cmd: SvcCmd::Exec { args } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1699,8 +1733,7 @@ fn main() -> ExitCode {
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1715,21 +1748,18 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Secret { cmd: SecretCmd::Exec { args } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1737,8 +1767,7 @@ fn main() -> ExitCode {
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1755,8 +1784,7 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
@@ -1766,14 +1794,12 @@ fn main() -> ExitCode {
                 _ => vec!["--list".to_string()],
             };
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1781,8 +1807,7 @@ fn main() -> ExitCode {
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
@@ -1797,48 +1822,37 @@ fn main() -> ExitCode {
             {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                    emit_err(json, &e.to_string(), 1)
                 }
             }
         }
         Domain::Env { cmd: EnvCmd::Export { format } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             let host = worktree_den_host(root.as_deref());
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(2);
+                    return emit_err(json, &e.to_string(), 2);
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            match format.as_str() {
-                "json" => {
-                    println!("{}", json!({ "schema_version": 1, "env": env_map }));
-                    ExitCode::SUCCESS
-                }
-                "dotenv" => {
+            match if json { ExportFormat::Json } else { format } {
+                ExportFormat::Json => println!("{}", json!({ "schema_version": 1, "env": env_map })),
+                ExportFormat::Dotenv => {
                     for (k, v) in &env_map {
-                        println!("{k}={v}");
+                        println!("{k}={}", shell::dotenv_value(v));
                     }
-                    ExitCode::SUCCESS
-                }
-                other => {
-                    eprintln!("den: unsupported export format '{other}' (use dotenv or json)");
-                    ExitCode::from(1)
                 }
             }
+            ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Build { out } } => {
             if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
@@ -1898,7 +1912,7 @@ fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return emit_err(json, &e, 2),
             };
-            let result = PathBuf::from("result");
+            let result = root.as_deref().unwrap_or_else(|| Path::new(".")).join("result");
             if result.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&result);
             }
@@ -1935,15 +1949,13 @@ fn main() -> ExitCode {
             let via_alias = target.split_once('.').is_some_and(|(alias, _)| envs.contains_key(alias));
             if via_alias {
                 if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(3);
+                    return emit_err(json, &e.to_string(), 3);
                 }
             }
             let dest = match hub::pull(&target, &dest_root, force, &envs) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
             if !cli.quiet {
@@ -1963,20 +1975,18 @@ fn main() -> ExitCode {
                 }
             }
             if let Err(e) = allow_current_dir(cli.base, cli.repo.as_deref()) {
-                eprintln!("den: {e}");
-                return ExitCode::from(3);
+                return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             };
-            match build_and_link(&merged, Some(&dest_root), Path::new("result")) {
+            match build_and_link(&merged, Some(&dest_root), &dest_root.join("result")) {
                 Ok(sp) => {
                     if !cli.quiet {
-                        println!("{} ./result -> {sp}", green("built"));
+                        println!("{} {} -> {sp}", green("built"), dest_root.join("result").display());
                     }
                     ExitCode::SUCCESS
                 }
@@ -1993,24 +2003,25 @@ fn main() -> ExitCode {
             };
             if publish {
                 if let Err(e) = ensure_repo_allowed(Some(&repo_root), TrustScope::Core, false) {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(3);
+                    return emit_err(json, &e.to_string(), 3);
                 }
             }
             match hub::push(target.as_deref(), &repo_root) {
-                Ok(true) => println!("{} {}", green("pushed"), target.as_deref().unwrap_or("(configured hub)")),
-                Ok(false) => println!("unchanged; nothing to push"),
+                Ok(true) if !cli.quiet => {
+                    println!("{} {}", green("pushed"), target.as_deref().unwrap_or("(configured hub)"))
+                }
+                Ok(true) => {}
+                Ok(false) if !cli.quiet => println!("unchanged; nothing to push"),
+                Ok(false) => {}
                 Err(e) => {
-                    eprintln!("den: {e}");
-                    return ExitCode::from(1);
+                    return emit_err(json, &e.to_string(), 1);
                 }
             }
             if publish {
                 let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("den: {e}");
-                        return ExitCode::from(1);
+                        return emit_err(json, &e.to_string(), 1);
                     }
                 };
                 match publish_profile(&merged, Some(&repo_root), None) {
@@ -2031,8 +2042,7 @@ fn main() -> ExitCode {
                 };
                 if let Some(parent) = cfg.parent() {
                     if let Err(e) = fs::create_dir_all(parent) {
-                        eprintln!("error: {e}");
-                        return ExitCode::from(1);
+                        return emit_err(json, &e.to_string(), 1);
                     }
                 }
                 let abs = fs::canonicalize(&p).unwrap_or(p);

@@ -136,6 +136,18 @@ pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
     None
 }
 
+/// A bare `-r <name>` must be an existing path or a named allowed env; anything else is a typo.
+pub fn validate_repo_arg(repo: Option<&Path>) -> Result<(), String> {
+    let Some(r) = repo else {
+        return Ok(());
+    };
+    let s = r.to_string_lossy();
+    if r.exists() || s.contains('/') || s.starts_with('.') || resolve_named_env(&s).is_some() {
+        return Ok(());
+    }
+    Err(format!("--repo '{s}' is neither an existing path nor a named den environment (see 'den trust list')"))
+}
+
 pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathBuf> {
     if use_default {
         return default_manifest_path().and_then(|p| {
@@ -315,7 +327,10 @@ fn resolve_include(
     fetch: bool,
 ) -> Result<Option<PathBuf>, String> {
     if inc.starts_with('/') || inc.starts_with('.') || inc.starts_with('~') {
-        let raw = base_dir.join(inc);
+        let raw = match (inc.strip_prefix("~/"), env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => base_dir.join(inc),
+        };
         return Ok(Some(if raw.is_dir() { raw.join(".den/den.toml") } else { raw }));
     }
     if let Some((alias, name)) = inc.split_once('.') {
@@ -666,7 +681,9 @@ fn build_allow_record(manifest: &Path, fetch: bool) -> Result<AllowRecord, Strin
     let manifest = canonical(manifest);
     let mut parts = Vec::new();
     let mut visited = BTreeSet::new();
-    if let Some(def) = default_manifest_path() {
+    // A repo with `no_default = true` ignores the global default, so its edits must not invalidate trust.
+    let skip_default = load_manifest_strict(&manifest).is_ok_and(|m| m.no_default);
+    if let Some(def) = default_manifest_path().filter(|_| !skip_default) {
         if def.exists() && canonical(&def) != manifest {
             append_allow_parts(&canonical(&def), &mut parts, &mut visited, true, fetch)?;
         }
@@ -808,7 +825,7 @@ pub fn revoke_allow(manifest: &Path) -> Result<bool, String> {
     let removed = kept.len() != existing.lines().filter(|l| !l.trim().is_empty()).count();
     if removed {
         let body = if kept.is_empty() { String::new() } else { format!("{}\n", kept.join("\n")) };
-        fs::write(&allow_file, body).map_err(|e| format!("{}: {e}", allow_file.display()))?;
+        write_atomic(&allow_file, &body)?;
     }
     Ok(removed)
 }
@@ -868,7 +885,17 @@ fn write_allow_record(canon: &Path, record: &AllowRecord) -> Result<(), String> 
         .map(|s| s.to_string())
         .collect();
     lines.push(record.format());
-    fs::write(&allow_file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())
+    write_atomic(&allow_file, &format!("{}\n", lines.join("\n")))
+}
+
+/// Writes `body` to a sibling temp file and renames it over `path`, so readers never see a partial allow file.
+fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }
 
 pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
