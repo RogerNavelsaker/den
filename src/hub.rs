@@ -1,6 +1,7 @@
 //! DenHub: a git repository holding named environments at `<name>/{den.toml,den.lock,den.nix}`.
 //! Remote hubs are cloned into `~/.local/share/den/hubs/<sha256(hub)>`; local hub paths are used in place.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -163,6 +164,67 @@ pub fn resolve_hub_include(name: &str, hub_url: &str, fetch: bool) -> Result<Opt
     Ok(Some(entry_dir(&root, name)?.join("den.toml")))
 }
 
+/// Entry names in a hub checkout that `pull` would accept, sorted.
+pub fn list_entries(hub_root: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(hub_root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| entry_dir(hub_root, n).is_ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A `<hub-alias>.<env>` reference to an entry in a `[envs]` hub.
+#[derive(Debug, PartialEq)]
+pub struct HubEnv {
+    pub hub: String,
+    pub name: String,
+}
+
+impl HubEnv {
+    pub fn reference(&self) -> String {
+        format!("{}.{}", self.hub, self.name)
+    }
+}
+
+/// Keeps entries whose name contains `query`. No query keeps everything.
+pub fn filter_hub_envs(hub: &str, names: &[String], query: Option<&str>) -> Vec<HubEnv> {
+    names
+        .iter()
+        .filter(|n| query.is_none_or(|q| n.contains(q)))
+        .map(|n| HubEnv { hub: hub.to_string(), name: n.clone() })
+        .collect()
+}
+
+/// Scans every `[envs]` hub. Untrusted repos never clone or fetch, so only already-cached hubs are read.
+/// With `fetch` and Core trust, a hub is cloned or updated. A failing hub is warned about and skipped.
+pub fn scan_hub_envs(envs: &BTreeMap<String, String>, core_ok: bool, fetch: bool, query: Option<&str>) -> Vec<HubEnv> {
+    let mut out = Vec::new();
+    for (alias, url) in envs {
+        if !core_ok || !(fetch || cached_hub_dir(url).is_some()) {
+            continue;
+        }
+        match checkout_hub(url, fetch) {
+            Ok(root) => out.extend(filter_hub_envs(alias, &list_entries(&root), query)),
+            Err(e) => eprintln!("den: skipping hub '{alias}': {e}"),
+        }
+    }
+    out
+}
+
+/// Resolves `<env-alias>.<name>` through `[envs]` first, then `<hub>:<name>` or a bare `<name>` via `split_target`.
+pub fn resolve_pull_target(target: &str, envs: &BTreeMap<String, String>) -> Result<(String, String), String> {
+    if let Some((alias, name)) = target.split_once('.') {
+        if let Some(url) = envs.get(alias) {
+            return Ok((url.clone(), name.to_string()));
+        }
+    }
+    split_target(target)
+}
+
 /// Splits `<hub>:<name>` on the last colon. A bare `<name>` uses the configured hub.
 pub fn split_target(target: &str) -> Result<(String, String), String> {
     if let Some((hub, name)) = target.rsplit_once(':') {
@@ -177,8 +239,8 @@ pub fn split_target(target: &str) -> Result<(String, String), String> {
 
 /// Copies `<hub>/<name>/` into `<dest_root>/.den/`. Refuses to overwrite an existing `den.toml`
 /// unless `force`; with `force`, entry files missing from the hub are removed from `.den/`.
-pub fn pull(target: &str, dest_root: &Path, force: bool) -> Result<PathBuf, String> {
-    let (hub, name) = split_target(target)?;
+pub fn pull(target: &str, dest_root: &Path, force: bool, envs: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    let (hub, name) = resolve_pull_target(target, envs)?;
     let hub_root = checkout_hub(&hub, true)?;
     let src = entry_dir(&hub_root, &name)?;
     let dest = den_dir(Some(dest_root));
@@ -268,6 +330,32 @@ fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Piped stdout: local env paths, then `<hub-alias>.<env>` refs, one per line.
+pub fn render_envs_plain(local: &[String], hubs: &[HubEnv]) -> String {
+    let mut out = String::new();
+    for p in local {
+        out.push_str(p);
+        out.push('\n');
+    }
+    for h in hubs {
+        out.push_str(&h.reference());
+        out.push('\n');
+    }
+    out
+}
+
+/// TTY stdout: each line tagged `local` or `hub` so `<hub-alias>.<env>` can be copied into `include` or `den pull`.
+pub fn render_envs_table(local: &[String], hubs: &[HubEnv]) -> String {
+    let mut out = String::new();
+    for p in local {
+        out.push_str(&format!("local  {p}\n"));
+    }
+    for h in hubs {
+        out.push_str(&format!("hub    {}\n", h.reference()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,7 +419,7 @@ mod tests {
         let target = format!("{}:rust", hub.display());
         let repo = scratch("pull-repo");
 
-        pull(&target, &repo, false).unwrap();
+        pull(&target, &repo, false, &BTreeMap::new()).unwrap();
         let dest = repo.join(".den");
         assert!(dest.join("den.toml").is_file());
         assert!(dest.join("den.lock").is_file());
@@ -339,9 +427,9 @@ mod tests {
         assert!(!dest.join("secretspec.toml").exists());
         assert!(!dest.join("build.log").exists());
 
-        assert!(pull(&target, &repo, false).is_err());
+        assert!(pull(&target, &repo, false, &BTreeMap::new()).is_err());
         write(&hub.join("rust/den.toml"), "name = \"rust\"\npackages = [\"jq\"]\n");
-        pull(&target, &repo, true).unwrap();
+        pull(&target, &repo, true, &BTreeMap::new()).unwrap();
         assert!(fs::read_to_string(dest.join("den.toml")).unwrap().contains("jq"));
         assert_eq!(fs::read_to_string(dest.join("den.lock")).unwrap(), "lock\n");
     }
@@ -405,5 +493,51 @@ mod tests {
         assert!(entry_dir(&root, "dotlink").is_err(), "symlinked .den accepted");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_env_refs_filter_by_query_and_keep_hub_alias() {
+        let names = vec!["rust".to_string(), "python".to_string(), "rust-web".to_string()];
+        let all = filter_hub_envs("site", &names, None);
+        assert_eq!(all.iter().map(HubEnv::reference).collect::<Vec<_>>(), ["site.rust", "site.python", "site.rust-web"]);
+        let some = filter_hub_envs("site", &names, Some("rust"));
+        assert_eq!(some, vec![
+            HubEnv { hub: "site".into(), name: "rust".into() },
+            HubEnv { hub: "site".into(), name: "rust-web".into() },
+        ]);
+        assert!(filter_hub_envs("site", &names, Some("zig")).is_empty());
+    }
+
+    #[test]
+    fn envs_plain_output_lists_local_then_hub_refs() {
+        let local = vec!["/repo/.den/den.toml".to_string()];
+        let hubs = vec![HubEnv { hub: "site".into(), name: "rust".into() }];
+        assert_eq!(render_envs_plain(&local, &hubs), "/repo/.den/den.toml\nsite.rust\n");
+        assert_eq!(render_envs_plain(&[], &[]), "");
+    }
+
+    #[test]
+    fn envs_table_tags_local_and_hub_entries() {
+        let local = vec!["/repo/.den/den.toml".to_string()];
+        let hubs = vec![HubEnv { hub: "site".into(), name: "rust".into() }];
+        assert_eq!(render_envs_table(&local, &hubs), "local  /repo/.den/den.toml\nhub    site.rust\n");
+    }
+
+    #[test]
+    fn list_entries_matches_pull_validation() {
+        let hub = scratch("list");
+        write(&hub.join("rust/den.toml"), "");
+        write(&hub.join("nested/.den/den.toml"), "");
+        write(&hub.join("empty/readme.md"), "");
+        write(&hub.join(".git/den.toml"), "");
+        assert_eq!(list_entries(&hub), vec!["nested".to_string(), "rust".to_string()]);
+    }
+
+    #[test]
+    fn pull_target_resolves_envs_alias_before_hub_syntax() {
+        let mut envs = BTreeMap::new();
+        envs.insert("site".to_string(), "/srv/hub".to_string());
+        assert_eq!(resolve_pull_target("site.rust", &envs).unwrap(), ("/srv/hub".to_string(), "rust".to_string()));
+        assert_eq!(resolve_pull_target("/srv/hub:rust", &envs).unwrap(), ("/srv/hub".to_string(), "rust".to_string()));
     }
 }
