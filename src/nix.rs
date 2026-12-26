@@ -144,14 +144,26 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// Renders the Nix attribute expression for one `<input>.<pkg>[@<rev>]` selector.
 /// `@rev` / `@daysBehind:` pins are only valid on multiverse inputs; on any other
 /// input they are rejected instead of silently installing the tip.
-pub(crate) fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
+/// Nix helper: use the multiverse `fast` attr when it evaluates, else the slow one.
+pub(crate) const DEN_FAST_LET: &str =
+    "_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;";
+
+pub(crate) fn pkg_expr(
+    p: &str,
+    alias: &str,
+    name: &str,
+    rev: Option<&str>,
+    output: Option<&str>,
+    is_mv: bool,
+) -> Result<String, String> {
+    let out = output.map(|o| format!(".{o}")).unwrap_or_default();
     if !is_mv {
         if let Some(r) = rev {
             return Err(format!(
                 "cannot pin '@{r}' on non-multiverse input '{alias}'; use a multiverse input or pin '{alias}' in [inputs] / den.lock"
             ));
         }
-        return Ok(format!("{alias}.{name}"));
+        return Ok(format!("{alias}.{name}{out}"));
     }
     Ok(match rev {
         Some(r) if r.starts_with("daysBehind:") => {
@@ -165,13 +177,17 @@ pub(crate) fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_m
                 return Err(format!("package '{p}': daysBehind days '{d}' must be a non-negative integer"));
             }
             let escaped_anchor = nix_str_escape(anchor);
-            format!("({alias}.daysBehind {escaped_anchor} {d}).{name}")
+            format!("({alias}.daysBehind {escaped_anchor} {d}).{name}{out}")
         }
         Some(r) => {
             let escaped_r = nix_str_escape(r);
-            format!("({alias}.at {escaped_r}).{name}")
+            format!(
+                "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out}) (({alias}.at {escaped_r}).{name}{out}))"
+            )
         }
-        None => format!("{alias}.tip.{name}"),
+        None => format!(
+            "(_denFast ({alias}.fast.tip.\"{name}\"{out}) ({alias}.tip.{name}{out}))"
+        ),
     })
 }
 
@@ -215,6 +231,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     }
 
     let mut pkg_exprs = Vec::new();
+    let mut uses_mv = false;
     for p in &merged.packages {
         let (base, output) = p
             .split_once('^')
@@ -244,14 +261,14 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
                 .get(alias)
                 .map(|u| u.contains("multiverse"))
                 .unwrap_or(false);
-        let expr = pkg_expr(p, alias, name, rev, is_mv)?;
-        pkg_exprs.push(match output {
-            Some(out) => format!("{expr}.{out}"),
-            None => expr,
-        });
+        uses_mv |= is_mv;
+        pkg_exprs.push(pkg_expr(p, alias, name, rev, output, is_mv)?);
     }
 
     let pkg_list = pkg_exprs.join(" ");
+    if uses_mv {
+        input_lets.push(format!("  {DEN_FAST_LET}"));
+    }
     let let_block = if input_lets.is_empty() {
         String::new()
     } else {
@@ -969,24 +986,62 @@ mod pin_tests {
 
     #[test]
     fn pins_work_on_multiverse_inputs() {
-        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), true).unwrap(), "(mv.at \"abc1234\").hello");
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\") ((mv.at \"abc1234\").hello))");
         assert_eq!(
-            pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), true).unwrap(),
+            pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), None, true).unwrap(),
             "(mv.daysBehind \"2026-01-02\" 3).hello"
         );
-        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, true).unwrap(), "mv.tip.hello");
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\") (mv.tip.hello))");
     }
 
     #[test]
     fn pins_rejected_on_non_multiverse_inputs() {
-        let rev = pkg_expr("nx.hello@abc1234", "nx", "hello", Some("abc1234"), false).unwrap_err();
+        let rev = pkg_expr("nx.hello@abc1234", "nx", "hello", Some("abc1234"), None, false).unwrap_err();
         assert_eq!(
             rev,
             "cannot pin '@abc1234' on non-multiverse input 'nx'; use a multiverse input or pin 'nx' in [inputs] / den.lock"
         );
-        let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), false)
+        let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), None, false)
             .unwrap_err();
         assert!(days.contains("cannot pin '@daysBehind:3:2026-01-02' on non-multiverse input 'nx'"));
-        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, false).unwrap(), "nx.hello");
+        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, None, false).unwrap(), "nx.hello");
+    }
+
+    #[test]
+    fn multiverse_tip_and_rev_emit_fast_with_fallback_and_output() {
+        assert_eq!(
+            pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, None, true).unwrap(),
+            "(_denFast (nx.fast.tip.\"jetbrains.idea\") (nx.tip.jetbrains.idea))"
+        );
+        assert_eq!(
+            pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), None, true).unwrap(),
+            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\") ((nx.at \"abc\").jetbrains.idea))"
+        );
+        assert_eq!(
+            pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), true).unwrap(),
+            "(_denFast (nx.fast.tip.\"hello\".dev) (nx.tip.hello.dev))"
+        );
+        assert_eq!(
+            pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), Some("dev"), true).unwrap(),
+            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev) ((nx.at \"abc\").hello.dev))"
+        );
+    }
+
+    #[test]
+    fn days_behind_stays_slow_and_output_applies() {
+        let e = pkg_expr("nx.hello@daysBehind:3:2026-01-02^dev", "nx", "hello", Some("daysBehind:3:2026-01-02"), Some("dev"), true)
+            .unwrap();
+        assert_eq!(e, "(nx.daysBehind \"2026-01-02\" 3).hello.dev");
+        assert!(!e.contains("fast"));
+    }
+
+    #[test]
+    fn non_multiverse_applies_output() {
+        assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), false).unwrap(), "nx.hello.dev");
+    }
+
+    #[test]
+    fn build_profile_defines_den_fast_helper() {
+        assert!(DEN_FAST_LET.contains("_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;"));
     }
 }
