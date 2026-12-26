@@ -212,6 +212,8 @@ mod tests {
         assert_eq!(strip_pkg_selector("nx.hello@abc1234"), "nx.hello");
         assert_eq!(strip_pkg_selector("nx.openssl^dev"), "nx.openssl");
         assert_eq!(strip_pkg_selector("nx.openssl@abc^dev"), "nx.openssl");
+        assert_eq!(strip_pkg_selector("nx.hello^dev"), "nx.hello");
+        assert_eq!(strip_pkg_selector("hello^dev"), "hello");
     }
 
     #[test]

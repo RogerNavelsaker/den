@@ -190,3 +190,80 @@ fn lock_check_reports_issues() {
     let e = stderr(&out);
     assert!(e.contains("issues:") && !e.contains("missing inputs:"), "{e}");
 }
+
+fn fake_nix(sb: &Sandbox) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = sb.path("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = sb.path("nix-calls");
+    let nix = bin.join("nix");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> {}\necho '{{\"locked\":{{\"type\":\"github\",\"rev\":\"abc\",\"narHash\":\"sha256-x\",\"url\":\"github:o/r/abc\"}}}}'\n",
+        log.display()
+    );
+    fs::write(&nix, script).unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, log)
+}
+
+fn den_with_nix(sb: &Sandbox, bin: &Path, args: &[&str]) -> Output {
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    Command::new(env!("CARGO_BIN_EXE_den"))
+        .args(args)
+        .current_dir(sb.path("work/repo"))
+        .env("HOME", sb.path("home"))
+        .env("PATH", path)
+        .env_remove("DEN_DEFAULT_MANIFEST")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn input_lock_preserves_matching_entries_but_update_reresolves() {
+    let sb = Sandbox::new("lockupd", "packages = []\n[inputs]\nnx = \"github:o/r\"\n");
+    sb.allow("work/repo");
+    let (bin, log) = fake_nix(&sb);
+    assert!(den_with_nix(&sb, &bin, &["-q", "input", "update"]).status.success());
+    let first = fs::read_to_string(&log).unwrap().lines().count();
+    assert!(first >= 1);
+    // lock: nothing to resolve for nx or nixpkgs.
+    let out = den_with_nix(&sb, &bin, &["-q", "input", "lock"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), first, "lock re-resolved");
+    // update: resolves again.
+    assert!(den_with_nix(&sb, &bin, &["-q", "input", "update"]).status.success());
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), first * 2);
+    // changed manifest URL => lock re-resolves only that input.
+    sb.add_repo("work/repo", "packages = []\n[inputs]\nnx = \"github:o/other\"\n");
+    sb.allow("work/repo");
+    assert!(den_with_nix(&sb, &bin, &["-q", "input", "lock"]).status.success());
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), first * 2 + 1);
+    assert!(calls.lines().last().unwrap().contains("github:o/other"));
+}
+
+#[test]
+fn base_conflicts_with_no_base() {
+    let sb = Sandbox::new("conflict", "packages = []\n");
+    let out = sb.den(&["--base", "--no-base", "env", "status"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("cannot be used with"), "{}", stderr(&out));
+}
+
+#[test]
+fn deactivate_removes_activated_path_entry() {
+    let sb = Sandbox::new("deact", "packages = []\n");
+    sb.allow("work/repo");
+    let out = Command::new(env!("CARGO_BIN_EXE_den"))
+        .args(["env", "deactivate", "--shell", "bash"])
+        .current_dir(sb.path("work/repo"))
+        .env("HOME", sb.path("home"))
+        .env("PATH", "/nix/store/x-env/bin:/usr/bin")
+        .env("DEN_PATH_ADDED", "/nix/store/x-env/bin")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let o = stdout(&out);
+    assert!(o.contains("export PATH='/usr/bin'") || o.contains("export PATH=/usr/bin"), "{o}");
+    assert!(o.contains("unset DEN_PATH_ADDED"), "{o}");
+}
