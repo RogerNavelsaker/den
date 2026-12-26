@@ -250,11 +250,15 @@ pub fn pull(target: &str, dest_root: &Path, force: bool, envs: &BTreeMap<String,
     let hub_root = checkout_hub(&hub, true)?;
     let src = entry_dir(&hub_root, &name)?;
     let dest = den_dir(Some(dest_root));
+    if is_symlink(&dest) { return Err(format!("refusing symlink {}", dest.display())); }
     if dest.join("den.toml").exists() && !force {
         return Err(format!(
             "{} exists; pass --force to overwrite",
             dest.join("den.toml").display()
         ));
+    }
+    for f in ENTRY_FILES {
+        preflight_file(&src.join(f), &dest.join(f))?;
     }
     fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     for f in ENTRY_FILES {
@@ -320,6 +324,18 @@ pub fn push(target: Option<&str>, repo_root: &Path) -> Result<bool, String> {
     git(&hub_root, &commit)?;
     git(&hub_root, &["push", "--quiet", "origin", "HEAD"])?;
     Ok(true)
+}
+
+fn preflight_file(src: &Path, dst: &Path) -> Result<(), String> {
+    for path in [src, dst] {
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return Err(format!("refusing non-file {}", path.display())),
+            Ok(_) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String> {
@@ -443,6 +459,24 @@ mod tests {
         pull(&target, &repo, true, &BTreeMap::new()).unwrap();
         assert!(fs::read_to_string(dest.join("den.toml")).unwrap().contains("jq"));
         assert_eq!(fs::read_to_string(dest.join("den.lock")).unwrap(), "lock\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_preflights_symlinks_before_copying() {
+        use std::os::unix::fs::symlink;
+        let hub = scratch("preflight-hub");
+        let repo = scratch("preflight-repo");
+        write(&hub.join("x/den.toml"), "new");
+        write(&hub.join("x/den.lock"), "new lock");
+        write(&repo.join(".den/den.toml"), "old");
+        symlink(repo.join("outside"), repo.join(".den/den.lock")).unwrap();
+        let target = format!("{}:x", hub.display());
+        assert!(pull(&target, &repo, true, &BTreeMap::new()).is_err());
+        assert_eq!(fs::read_to_string(repo.join(".den/den.toml")).unwrap(), "old");
+        let other = scratch("preflight-link");
+        symlink(repo.join(".den"), other.join(".den")).unwrap();
+        assert!(pull(&target, &other, true, &BTreeMap::new()).is_err());
     }
 
     fn git_plain(dir: &Path, args: &[&str]) {

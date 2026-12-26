@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::manifest::{
     DenManifest, MergedManifest, Provenance, add_input_preserving_comments, add_package_preserving_comments, allow_current_dir,
     allow_file_path, build_env, default_config_path, default_manifest_path, den_dir,
-    ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
+    manifest_for_root, ensure_repo_allowed, is_manifest_allowed, merged_manifest_no_fetch, merged_manifest_strict, refresh_allow_after_cli_edit, refresh_allow_after_write,
     record_allow, revoke_allow, validate_repo_arg, TrustScope,
     remove_input_preserving_comments, remove_package_preserving_comments, resolve_repo_root, target_manifest_path,
 };
@@ -524,8 +524,10 @@ fn command_needs_lock(c: &Domain) -> bool {
                 | EnvCmd::Publish { .. }
                 | EnvCmd::Containerize { .. }
         ),
-        Domain::Svc { cmd } => matches!(cmd, SvcCmd::Up),
-        Domain::Task { cmd } => matches!(cmd, TaskCmd::Run { .. }),
+        Domain::Svc { cmd } => matches!(cmd, SvcCmd::Up | SvcCmd::Exec { .. }),
+        Domain::Task { cmd } => matches!(cmd, TaskCmd::Run { .. } | TaskCmd::Exec { .. } | TaskCmd::List),
+        Domain::Secret { cmd: SecretCmd::Exec { .. } } => true,
+        Domain::Hub { cmd: HubCmd::Pull { allow: true, .. } } => true,
         _ => false,
     }
 }
@@ -537,13 +539,13 @@ fn core_gate_passes(root: Option<&Path>) -> bool {
 
 /// Whether `root`'s manifest passes the Core gate. Read before den rewrites `den.lock`.
 fn core_trusted(root: Option<&Path>) -> bool {
-    root.is_some_and(|r| is_manifest_allowed(&r.join(".den/den.toml"), TrustScope::Core).unwrap_or(false))
+    root.is_some_and(|r| is_manifest_allowed(&manifest_for_root(r), TrustScope::Core).unwrap_or(false))
 }
 
 /// Re-records trust after `den input lock` or `den input update` wrote `lock_path`, only if Core trust held before.
 fn refresh_allow_after_lock(root: Option<&Path>, was_trusted: bool, lock_path: &Path) -> Result<(), String> {
     match root {
-        Some(r) => refresh_allow_after_write(&r.join(".den/den.toml"), was_trusted, &[lock_path.to_path_buf()]),
+        Some(r) => refresh_allow_after_write(&manifest_for_root(r), was_trusted, &[lock_path.to_path_buf()]),
         None => Ok(()),
     }
 }
@@ -561,11 +563,26 @@ fn main() -> ExitCode {
         }
     }
     let root = resolve_repo_root(cli.base, cli.repo.as_deref());
+    let trust_root = root.clone().or_else(|| if cli.no_base { None } else {
+        default_manifest_path().filter(|p| p.exists()).and_then(|p| {
+            let dir = p.parent()?;
+            Some(if dir.file_name().is_some_and(|n| n == ".den") { dir.parent()?.to_path_buf() } else { dir.to_path_buf() })
+        })
+    });
     let target_path = target_manifest_path(cli.base, cli.repo.as_deref());
 
     let json = cli.json;
     if cli.locked && command_needs_lock(&cli.command) {
-        let trusted = core_gate_passes(root.as_deref());
+        let scope = match &cli.command {
+            Domain::Task { .. } | Domain::Secret { .. } | Domain::Svc { cmd: SvcCmd::Exec { .. } } => TrustScope::Exec,
+            Domain::Env { cmd: EnvCmd::Exec { .. } } if den_dir(root.as_deref()).join("secretspec.toml").exists() => TrustScope::Exec,
+            _ => TrustScope::Core,
+        };
+        if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), scope, false) {
+            if matches!(&cli.command, Domain::Env { cmd: EnvCmd::Activate { if_allowed: true, .. } }) { return ExitCode::from(3); }
+            return emit_err(json, &e, 3);
+        }
+        let trusted = core_gate_passes(trust_root.as_deref());
         let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), trusted) {
             Ok(v) => v,
             Err(e) => return emit_err(json, &format!("--locked failed: {e}"), 1),
@@ -592,6 +609,9 @@ fn main() -> ExitCode {
                 }
             }
             // Only files this command creates are auto-trusted; pre-existing ones need explicit review.
+            let repo_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let siblings_exist = ["den.nix", "den.lock", "justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"].iter().any(|f| base_dir.join(f).symlink_metadata().is_ok())
+                || ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"].iter().any(|f| repo_dir.join(f).symlink_metadata().is_ok());
             let manifest_created = !manifest.exists();
             if manifest_created {
                 let template = "packages = []\n\n[inputs]\nnx = \"github:fzakaria/nixpkgs-multiverse\"\n";
@@ -618,16 +638,17 @@ fn main() -> ExitCode {
             } else if !cli.quiet {
                 println!("{} exists; review and run 'direnv allow'", envrc.display());
             }
-            if manifest_created {
+            if manifest_created && !siblings_exist {
                 if let Err(e) = record_allow(&manifest) {
                     return emit_err(json, &e.to_string(), 1);
                 }
             }
+            if siblings_exist { eprintln!("den: existing configuration requires review; run 'den trust allow'"); }
             if envrc_created && envrc.exists() {
                 let _ = Command::new("direnv").arg("allow").arg(&envrc).output();
             }
             if !cli.quiet && !is_agent_or_ci() {
-                let state = if manifest_created { "allowed" } else { "not allowed" };
+                let state = if manifest_created && !siblings_exist { "allowed" } else { "not allowed" };
                 println!("⚡︎ {} {} ({state})", green("initialized"), manifest.display());
             }
             ExitCode::SUCCESS
@@ -681,7 +702,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Reload } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let cache_file = den_dir(root.as_deref()).join(".cache");
@@ -735,7 +756,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Pkg { cmd: PkgCmd::Show { package } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let base = search::strip_pkg_selector(&package);
@@ -798,7 +819,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Shell } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, true) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -824,7 +845,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Pkg { cmd: PkgCmd::Search { query } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -873,7 +894,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Status } => {
-            let (sources, merged, prov) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+            let (sources, merged, prov) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(trust_root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     return emit_err(json, &e.to_string(), 1);
@@ -923,7 +944,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Activate { if_allowed, shell, async_build } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, !if_allowed) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, !if_allowed) {
                 if !if_allowed {
                     eprintln!("den: {e}");
                 }
@@ -1037,7 +1058,7 @@ fn main() -> ExitCode {
         }
         Domain::Pkg { cmd: PkgCmd::Add { package, search } } => {
             if search {
-                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                     return emit_err(json, &e.to_string(), 3);
                 }
                 let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1161,7 +1182,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::Update => {
-                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                     return emit_err(json, &e.to_string(), 3);
                 }
                 let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1187,7 +1208,7 @@ fn main() -> ExitCode {
                 }
             }
             InputCmd::List => {
-                let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+                let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(trust_root.as_deref())) {
                     Ok(v) => v,
                     Err(e) => return emit_err(json, &e, 1),
                 };
@@ -1202,11 +1223,11 @@ fn main() -> ExitCode {
             }
             InputCmd::Lock { check } => {
                 if !check {
-                    if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                    if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                         return emit_err(json, &e, 3);
                     }
                 }
-                let trusted = core_gate_passes(root.as_deref());
+                let trusted = core_gate_passes(trust_root.as_deref());
                 let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), trusted) {
                     Ok(v) => v,
                     Err(e) => return emit_err(json, &e, 1),
@@ -1253,7 +1274,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Hub { cmd: HubCmd::List { query, fetch } } => {
-            let core_ok = core_gate_passes(root.as_deref());
+            let core_ok = core_gate_passes(trust_root.as_deref());
             let hub_urls = match merged_manifest_no_fetch(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok((_, m, _)) => m.envs,
                 Err(e) => {
@@ -1297,7 +1318,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Deactivate { shell } } => {
-            let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(root.as_deref())) {
+            let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(trust_root.as_deref())) {
                 Ok(v) => v,
                 Err(e) => {
                     return emit_err(json, &e.to_string(), 1);
@@ -1305,7 +1326,7 @@ fn main() -> ExitCode {
             };
             // Env unsets always run; on_leave is code, so it needs Core trust.
             let on_leave = match merged.hooks.on_leave.as_deref() {
-                Some(hook) => match ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                Some(hook) => match ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                     Ok(()) => Some(hook),
                     Err(e) => {
                         eprintln!("den: on_leave hook suppressed: {e}");
@@ -1344,7 +1365,7 @@ fn main() -> ExitCode {
             } else {
                 TrustScope::Core
             };
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), scope, true) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), scope, true) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1425,7 +1446,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Task { cmd: TaskCmd::Run { ref name, ref args } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, true) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1477,7 +1498,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Svc { cmd: SvcCmd::Up } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, true) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, true) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1523,7 +1544,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Svc { cmd: SvcCmd::Down } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
@@ -1553,18 +1574,18 @@ fn main() -> ExitCode {
             let pc_ok = has_bin("process-compose");
             let just_ok = has_bin("just");
             let secretspec_ok = has_bin("secretspec");
-            let has_repo = root.as_ref().map(|r| r.join(".den/den.toml").exists()).unwrap_or(false);
+            let has_repo = root.as_ref().map(|r| manifest_for_root(r).exists()).unwrap_or(false);
             let base = root.as_deref().unwrap_or_else(|| Path::new("."));
 
             // Configured-feature detection: optional tools are only required when the repo uses them.
-            let trusted = core_gate_passes(root.as_deref());
-            let manifest = load_merged(cli.base, cli.no_base, cli.repo.as_deref(), trusted)
+            let trusted = core_gate_passes(trust_root.as_deref());
+            let manifest = load_merged(cli.base, cli.no_base, cli.repo.as_deref(), false)
                 .ok()
                 .map(|(_, m, _)| m);
             let lock_ok = trusted
                 && manifest
                     .as_ref()
-                    .and_then(|m| check_lock(m, root.as_deref(), true).ok())
+                    .and_then(|m| check_lock(m, root.as_deref(), false).ok())
                     .is_some_and(|issues| issues.is_empty());
             let uses_mv = manifest.as_ref().is_some_and(|m| {
                 m.packages.iter().any(|p| p.starts_with("mv."))
@@ -1719,7 +1740,7 @@ fn main() -> ExitCode {
             if checks.iter().any(|c| c.required && !c.ok) { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         Domain::Svc { cmd: SvcCmd::Exec { args } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1753,7 +1774,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Secret { cmd: SecretCmd::Exec { args } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1793,7 +1814,7 @@ fn main() -> ExitCode {
                 TaskCmd::Exec { args } => args,
                 _ => vec!["--list".to_string()],
             };
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Exec, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Exec, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1827,7 +1848,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Env { cmd: EnvCmd::Export { format } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e.to_string(), 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1855,7 +1876,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Domain::Env { cmd: EnvCmd::Build { out } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, true) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, true) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1878,7 +1899,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Env { cmd: EnvCmd::Publish { cache } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1901,7 +1922,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Env { cmd: EnvCmd::Containerize { tag, load } } => {
-            if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                 return emit_err(json, &e, 3);
             }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -1948,7 +1969,7 @@ fn main() -> ExitCode {
             // A manifest-defined [envs] URL is untrusted input: gate before cloning it.
             let via_alias = target.split_once('.').is_some_and(|(alias, _)| envs.contains_key(alias));
             if via_alias {
-                if let Err(e) = ensure_repo_allowed(root.as_deref(), TrustScope::Core, false) {
+                if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                     return emit_err(json, &e.to_string(), 3);
                 }
             }

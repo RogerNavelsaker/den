@@ -197,7 +197,7 @@ pub fn target_manifest_path(use_default: bool, repo: Option<&Path>) -> Option<Pa
     if use_default {
         return default_manifest_path();
     }
-    resolve_repo_root(false, repo).map(|r| r.join(".den/den.toml"))
+    resolve_repo_root(false, repo).map(|r| manifest_for_root(&r))
 }
 
 pub fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
@@ -409,7 +409,7 @@ fn merged_manifest_with(
 
     let repo_root = resolve_repo_root(use_default, repo);
     let repo_no_default = if let Some(ref root) = repo_root {
-        let rm = root.join(".den/den.toml");
+        let rm = manifest_for_root(root);
         if rm.exists() {
             load_manifest_strict(&rm)?.no_default
         } else {
@@ -428,7 +428,7 @@ fn merged_manifest_with(
     }
 
     if let Some(root) = repo_root {
-        let repo_manifest = root.join(".den/den.toml");
+        let repo_manifest = manifest_for_root(&root);
         if repo_manifest.exists() {
             load_with_includes(&repo_manifest, &mut merged, &mut visited, &mut sources, &mut prov, "repo", false, fetch)?;
         }
