@@ -68,6 +68,12 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
             return Some(format!("{base}{sep}rev={rev}"));
         }
     }
+    if let Some(hash) = v.get("locked").and_then(|l| l.get("narHash")).and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
+        if v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
+            let sep = if base.contains('?') { '&' } else { '?' };
+            return Some(format!("{base}{sep}narHash={}", hash.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")));
+        }
+    }
     Some(base.to_string())
 }
 
@@ -83,6 +89,7 @@ fn validate_locked_metadata(meta_json: &str) -> Result<(), &'static str> {
     if !non_empty("url") && !non_empty("path") && !non_empty("type") {
         return Err("invalid");
     }
+    if extract_locked_url(meta_json).is_none() { return Err("invalid"); }
     Ok(())
 }
 
@@ -93,6 +100,13 @@ fn extract_original_url(meta_json: &str) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| extract_locked_url(meta_json))
+}
+
+/// Locked URL for `alias` recorded in `<root>/.den/den.lock`, if any.
+pub fn locked_input_url(root: Option<&Path>, alias: &str) -> Option<String> {
+    let raw = fs::read_to_string(crate::manifest::den_dir(root).join("den.lock")).ok()?;
+    let locked: BTreeMap<String, String> = toml::from_str(&raw).ok()?;
+    locked.get(alias).and_then(|m| extract_locked_url(m))
 }
 
 pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<String> {
@@ -130,7 +144,7 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// Renders the Nix attribute expression for one `<input>.<pkg>[@<rev>]` selector.
 /// `@rev` / `@daysBehind:` pins are only valid on multiverse inputs; on any other
 /// input they are rejected instead of silently installing the tip.
-fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
+pub(crate) fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
     if !is_mv {
         if let Some(r) = rev {
             return Err(format!(
@@ -332,6 +346,10 @@ pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf>
 }
 
 pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::path::PathBuf, usize), String> {
+    let repo_layer = if let Some(r) = root.filter(|r| crate::manifest::manifest_for_root(r).exists()) {
+        Some(crate::manifest::merged_manifest_strict(false, true, Some(r))?.1)
+    } else { None };
+    let merged = repo_layer.as_ref().unwrap_or(merged);
     let base_dir = den_dir(root);
     let mut locked = BTreeMap::new();
     for (alias, url) in &merged.inputs {
@@ -359,25 +377,6 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
             if out.status.success() {
                 locked.insert(
                     "nixpkgs".to_string(),
-                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                );
-            }
-        }
-    }
-    if !merged.packages.is_empty() {
-        let mut solve = Command::new("mvs");
-        solve.arg("solve");
-        for p in &merged.packages {
-            let base = p.split('^').next().unwrap_or(p);
-            let pkg_ref = base.split('@').next().unwrap_or(base);
-            if let Some((_, name)) = split_pkg_ref(pkg_ref) {
-                solve.arg(name);
-            }
-        }
-        if let Ok(out) = solve.output() {
-            if out.status.success() {
-                locked.insert(
-                    "mvs_solve".to_string(),
                     String::from_utf8_lossy(&out.stdout).trim().to_string(),
                 );
             }
@@ -443,6 +442,10 @@ fn hub_head(hub_dir: &Path) -> Result<String, String> {
 /// Verifies den.lock against the manifest. `fetch` allows cloning an uncached remote hub to check its rev;
 /// without it an uncached hub is reported as `unavailable:env:<alias>` and nothing is cloned.
 pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Result<Vec<String>, String> {
+    let repo_layer = if let Some(r) = root.filter(|r| crate::manifest::manifest_for_root(r).exists()) {
+        Some(if fetch { crate::manifest::merged_manifest_strict(false, true, Some(r))? } else { crate::manifest::merged_manifest_no_fetch(false, true, Some(r))? }.1)
+    } else { None };
+    let merged = repo_layer.as_ref().unwrap_or(merged);
     let lock_path = den_dir(root).join("den.lock");
     if !lock_path.exists() {
         return Err(format!("{} not found; run 'den input lock'", lock_path.display()));
@@ -482,7 +485,6 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
             continue;
         }
         if k != "nixpkgs"
-            && k != "mvs_solve"
             && k != "packages_hash"
             && !k.starts_with("url:")
             && !merged.inputs.contains_key(k)
@@ -775,6 +777,31 @@ mod lock_tests {
         ] {
             assert!(!is_valid_store_path_shape(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn lock_check_uses_repo_layer_instead_of_personal_base() {
+        let root = std::env::temp_dir().join(format!("den-portable-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".den")).unwrap();
+        fs::write(root.join(".den/den.toml"), "packages = []\n").unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("nixpkgs".to_string(), GITHUB_META.to_string());
+        entries.insert("packages_hash".to_string(), crate::shell::stable_hash_hex(b""));
+        write_lock(&root, entries);
+        let mut personal = DenManifest::default();
+        personal.packages.push("personal".to_string());
+        personal.inputs.insert("personal".to_string(), "github:personal/base".to_string());
+        assert_eq!(super::check_lock(&personal, Some(&root), false).unwrap(), Vec::<String>::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nar_hash_is_carried_into_locked_url() {
+        let meta = r#"{"locked":{"url":"https://example.test/archive","narHash":"sha256-a+b/="}}"#;
+        assert!(super::validate_locked_metadata(meta).is_ok());
+        assert_eq!(super::extract_locked_url(meta).unwrap(), "https://example.test/archive?narHash=sha256-a%2Bb%2F%3D");
+        assert!(super::validate_locked_metadata(r#"{"locked":{"type":"github","narHash":"x"}}"#).is_err());
     }
 
     fn write_lock(root: &Path, entries: BTreeMap<String, String>) {
