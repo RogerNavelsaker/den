@@ -656,13 +656,13 @@ fn read_part(path: &Path, scope: TrustScope, parts: &mut Vec<AllowPart>) -> Resu
 /// `is_primary` is true for the manifest being gated (and the global default). Tool files
 /// (`justfile`, `process-compose.yaml`, `secretspec.toml`) and repo-root siblings are hashed only for
 /// primary manifests; included manifests contribute their TOML, nested includes, and sibling `den.nix`.
+/// Sibling files of `den.toml` (and repo-root equivalents) that execute code; trust scope `Exec`.
+pub const EXEC_SIBLINGS: [&str; 5] = ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"];
+
 /// Files whose trust is `Exec` by name; everything else tracked is `Core`.
 fn is_exec_label(label: &str) -> bool {
     let name = Path::new(label).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    matches!(
-        name,
-        "justfile" | "Justfile" | "process-compose.yaml" | "process-compose.yml" | "secretspec.toml"
-    )
+    EXEC_SIBLINGS.contains(&name)
 }
 
 /// `is_primary` is true for the manifest being gated (and the global default). Tool files
@@ -692,14 +692,8 @@ fn append_allow_parts(
     }
     let mut siblings = vec![("den.nix", TrustScope::Core)];
     if is_primary {
-        siblings.extend([
-            ("den.lock", TrustScope::Core),
-            ("secretspec.toml", TrustScope::Exec),
-            ("justfile", TrustScope::Exec),
-            ("Justfile", TrustScope::Exec),
-            ("process-compose.yml", TrustScope::Exec),
-            ("process-compose.yaml", TrustScope::Exec),
-        ]);
+        siblings.push(("den.lock", TrustScope::Core));
+        siblings.extend(EXEC_SIBLINGS.map(|n| (n, TrustScope::Exec)));
     }
     for (rel, scope) in siblings {
         let p = base_dir.join(rel);
@@ -714,7 +708,7 @@ fn append_allow_parts(
     let is_global_default = default_manifest_path().is_some_and(|d| canonical(&d) == canonical(manifest));
     if is_primary && !is_global_default {
         if let Some(repo_root) = base_dir.parent() {
-            for name in ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"] {
+            for name in EXEC_SIBLINGS {
                 let p = repo_root.join(name);
                 if p.exists() {
                     read_part(&p, TrustScope::Exec, parts)?;
