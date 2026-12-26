@@ -316,6 +316,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         let cache_file = base_dir.join(".cache");
         fs::write(&cache_file, format!("{key}\t{store_path}\n"))
             .map_err(|e| format!("{}: {e}", cache_file.display()))?;
+        let _ = fs::remove_file(base_dir.join("build.log"));
         Ok(Some(store_path))
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -345,14 +346,31 @@ pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf>
     }
 }
 
-pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::path::PathBuf, usize), String> {
+/// Writes den.lock. `update` re-resolves every input and nixpkgs; otherwise existing entries whose
+/// recorded `url:<alias>` matches the manifest and whose metadata validates are kept as-is.
+pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> Result<(std::path::PathBuf, usize), String> {
     let repo_layer = if let Some(r) = root.filter(|r| crate::manifest::manifest_for_root(r).exists()) {
         Some(crate::manifest::merged_manifest_strict(false, true, Some(r))?.1)
     } else { None };
     let merged = repo_layer.as_ref().unwrap_or(merged);
     let base_dir = den_dir(root);
+    let previous: BTreeMap<String, String> = if update {
+        BTreeMap::new()
+    } else {
+        fs::read_to_string(base_dir.join("den.lock"))
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default()
+    };
     let mut locked = BTreeMap::new();
     for (alias, url) in &merged.inputs {
+        if let Some(meta) = previous.get(alias) {
+            if previous.get(&format!("url:{alias}")) == Some(url) && validate_locked_metadata(meta).is_ok() {
+                locked.insert(alias.clone(), meta.clone());
+                locked.insert(format!("url:{alias}"), url.clone());
+                continue;
+            }
+        }
         let out = Command::new("nix")
             .args(["flake", "metadata", "--json", url])
             .output()
@@ -368,6 +386,9 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
         );
         locked.insert(format!("url:{alias}"), url.clone());
+    }
+    if let Some(meta) = previous.get("nixpkgs").filter(|m| validate_locked_metadata(m).is_ok()) {
+        locked.entry("nixpkgs".to_string()).or_insert_with(|| meta.clone());
     }
     if !locked.contains_key("nixpkgs") {
         if let Ok(out) = Command::new("nix")
