@@ -213,6 +213,12 @@ enum PkgCmd {
     Search { query: String },
     /// Show package metadata (version, description, outputs) via mvs or nix eval.
     Show { package: String },
+    /// Run a package's main program via mvs run (multiverse) or nix run.
+    Run {
+        package: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Add a package to .den/den.toml.
     #[command(alias = "install")]
     Add {
@@ -787,7 +793,7 @@ fn main() -> ExitCode {
                     };
                     let url = nix::locked_input_url(root.as_deref(), alias).unwrap_or_else(|| url.clone());
                     if search::is_multiverse_url(&url) {
-                        let expr = match nix::pkg_expr(&package, "m", name, search::pkg_selector_rev(&package), true) {
+                        let expr = match nix::pkg_expr(&package, "m", name, search::pkg_selector_rev(&package), None, true) {
                             Ok(e) => e,
                             Err(e) => return emit_err(json, &e, 1),
                         };
@@ -801,7 +807,7 @@ fn main() -> ExitCode {
             };
             let inner = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; meta = p.meta or {}; }";
             let apply = match &mv_select {
-                Some(sel) => format!("m: ({inner}) ({sel})"),
+                Some(sel) => format!("m: let {} in ({inner}) ({sel})", nix::DEN_FAST_LET),
                 None => inner.to_string(),
             };
             let apply = apply.as_str();
@@ -869,6 +875,54 @@ fn main() -> ExitCode {
                 Err(e) => {
                     emit_err(json, &e.to_string(), 1)
                 }
+            }
+        }
+        Domain::Pkg { cmd: PkgCmd::Run { package, args } } => {
+            if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, true) {
+                return emit_err(json, &e.to_string(), 3);
+            }
+            let mut inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
+                Ok((_, m, _)) => m.inputs,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            for (alias, url) in inputs.iter_mut() {
+                if let Some(locked) = nix::locked_input_url(root.as_deref(), alias) {
+                    *url = locked;
+                }
+            }
+            let plan = match search::plan_run(&package, &inputs) {
+                Ok(p) => p,
+                Err(e) => return emit_err(json, &e, 1),
+            };
+            if let Some(spec) = &plan.mvs_spec {
+                let mut c = Command::new("mvs");
+                c.args(["run", spec]);
+                if !args.is_empty() {
+                    c.arg("--").args(&args);
+                }
+                match c.status() {
+                    Ok(s) => return exit_code_from_status(s),
+                    // Only a missing mvs falls back; a failing program must not be re-run.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return emit_err(json, &format!("mvs run: {e}"), 1),
+                }
+            }
+            let mut c = Command::new("nix");
+            c.args(["run", "--extra-experimental-features", "nix-command flakes"]);
+            match &plan.nix {
+                search::NixTarget::Installable(i) => {
+                    c.arg(i);
+                }
+                search::NixTarget::Expr(x) => {
+                    c.args(["--impure", "--expr", x]);
+                }
+            }
+            if !args.is_empty() {
+                c.arg("--").args(&args);
+            }
+            match c.status() {
+                Ok(s) => exit_code_from_status(s),
+                Err(e) => emit_err(json, &format!("nix run: {e}"), 1),
             }
         }
         Domain::Pkg { cmd: PkgCmd::Search { query } } => {
@@ -2233,6 +2287,18 @@ mod tests {
         assert_eq!(stable_hash_hex(b"den"), stable_hash_hex(b"den"));
         assert_ne!(stable_hash_hex(b"den"), stable_hash_hex(b"den2"));
         assert_eq!(stable_hash_hex(b"den").len(), 64);
+    }
+
+    #[test]
+    fn pkg_run_parses_trailing_args() {
+        let cli = Cli::try_parse_from(["den", "pkg", "run", "nx.hello", "--", "--version", "-x"]).unwrap();
+        match cli.command {
+            Domain::Pkg { cmd: PkgCmd::Run { package, args } } => {
+                assert_eq!(package, "nx.hello");
+                assert_eq!(args, vec!["--version", "-x"]);
+            }
+            _ => panic!("expected pkg run"),
+        }
     }
 
     #[test]
