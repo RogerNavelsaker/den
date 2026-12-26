@@ -143,7 +143,17 @@ pub fn nu_quote(s: &str) -> String {
 
 /// Nushell: set the env record, then run `on_enter` (a POSIX snippet) through `sh`.
 pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_enter: Option<&str>) -> String {
-    let fields: Vec<String> = env.iter().map(|(k, v)| format!("{}: {}", nu_quote(k), nu_quote(v))).collect();
+    // Nushell wants PATH as a list; split the colon-joined value on the platform separator.
+    let fields: Vec<String> = env
+        .iter()
+        .map(|(k, v)| {
+            if k == "PATH" {
+                format!("{}: ({} | split row (char esep))", nu_quote(k), nu_quote(v))
+            } else {
+                format!("{}: {}", nu_quote(k), nu_quote(v))
+            }
+        })
+        .collect();
     let mut out = format!("load-env {{{}}}\n", fields.join(", "));
     if let Some(hook) = on_enter {
         out.push_str(&format!("^sh -c {}\n", nu_quote(hook)));
@@ -171,7 +181,10 @@ pub fn direnv_hook_snippet(shell: &str) -> String {
             "$env.config = ($env.config | upsert hooks.pre_prompt (\n",
             "    ($env.config.hooks?.pre_prompt? | default []) | append {||\n",
             "        if (which direnv | is-empty) { return }\n",
-            "        direnv export json | from json | default {} | load-env\n",
+            "        let d = (direnv export json | from json | default {})\n",
+            "        for k in ($d | columns) { if ($d | get $k) == null { hide-env -i $k } }\n",
+            "        let keep = ($d | columns | where {|k| ($d | get $k) != null })\n",
+            "        load-env ($d | select ...$keep)\n",
             "    }\n",
             "))\n"
         )
@@ -240,6 +253,21 @@ mod tests {
         assert!(out.contains("hide-env -i \"A\"\n"));
         assert!(out.ends_with("^sh -c \"echo bye\"\n"));
         assert!(!out.contains("unset"));
+    }
+
+    #[test]
+    fn nu_path_is_a_list() {
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/a/bin:/usr/bin".to_string());
+        let out = render_activate_nu(&env, None);
+        assert_eq!(out, "load-env {\"PATH\": (\"/a/bin:/usr/bin\" | split row (char esep))}\n");
+    }
+
+    #[test]
+    fn nu_hook_hides_null_vars() {
+        let h = direnv_hook_snippet("nu");
+        assert!(h.contains("hide-env -i $k"), "{h}");
+        assert!(h.contains("== null"), "{h}");
     }
 
     #[test]
