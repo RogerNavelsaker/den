@@ -96,11 +96,10 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
         Some(r) => format!("{name}@{r}"),
         None => name.to_string(),
     });
-    let expr = crate::nix::pkg_expr(package, "m", name, rev, output, true)?;
+    let expr = crate::nix::pkg_expr_slow(package, "m", name, rev, output, true)?;
     let nix = NixTarget::Expr(format!(
-        "let m = (builtins.getFlake {}).multiverse.${{builtins.currentSystem}}; {} in {expr}",
-        crate::nix::nix_str_escape(url),
-        crate::nix::DEN_FAST_LET
+        "let m = (builtins.getFlake {}).multiverse.${{builtins.currentSystem}}; in {expr}",
+        crate::nix::nix_str_escape(url)
     ));
     Ok(RunPlan { mvs_spec, nix })
 }
@@ -385,7 +384,13 @@ mod tests {
         let p = plan_run("nx.hello@abc", &inputs).unwrap();
         assert_eq!(p.mvs_spec.as_deref(), Some("hello@abc"));
         let NixTarget::Expr(x) = p.nix else { panic!() };
-        assert!(x.contains("m.fast.at \"abc\"") && x.contains("_denFast"));
+        assert!(x.contains("m.at \"abc\"") && !x.contains("fast.") && !x.contains("_denFast"));
+        let p = plan_run("nx.hello^out", &inputs).unwrap();
+        let NixTarget::Expr(x) = p.nix else { panic!() };
+        assert!(x.contains("m.tip.hello.out") && !x.contains("fast.") && !x.contains("_denFast"));
+        let p = plan_run("nx.hello@daysBehind:3:2026-01-02", &inputs).unwrap();
+        let NixTarget::Expr(x) = p.nix else { panic!() };
+        assert!(x.contains("m.daysBehind") && !x.contains("fast.") && !x.contains("_denFast"));
         // unqualified dotted name resolves against the multiverse input
         let p = plan_run("jetbrains.idea", &inputs).unwrap();
         assert_eq!(p.mvs_spec.as_deref(), Some("jetbrains.idea"));

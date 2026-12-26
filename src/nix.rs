@@ -156,6 +156,30 @@ pub(crate) fn pkg_expr(
     output: Option<&str>,
     is_mv: bool,
 ) -> Result<String, String> {
+    pkg_expr_mode(p, alias, name, rev, output, is_mv, true)
+}
+
+/// Real (non-fast) derivation expr; required by `nix run`, which rejects fast fake derivations.
+pub(crate) fn pkg_expr_slow(
+    p: &str,
+    alias: &str,
+    name: &str,
+    rev: Option<&str>,
+    output: Option<&str>,
+    is_mv: bool,
+) -> Result<String, String> {
+    pkg_expr_mode(p, alias, name, rev, output, is_mv, false)
+}
+
+fn pkg_expr_mode(
+    p: &str,
+    alias: &str,
+    name: &str,
+    rev: Option<&str>,
+    output: Option<&str>,
+    is_mv: bool,
+    fast: bool,
+) -> Result<String, String> {
     let out = output.map(|o| format!(".{o}")).unwrap_or_default();
     if !is_mv {
         if let Some(r) = rev {
@@ -179,12 +203,14 @@ pub(crate) fn pkg_expr(
             let escaped_anchor = nix_str_escape(anchor);
             format!("({alias}.daysBehind {escaped_anchor} {d}).{name}{out}")
         }
+        Some(r) if !fast => format!("(({alias}.at {}).{name}{out})", nix_str_escape(r)),
         Some(r) => {
             let escaped_r = nix_str_escape(r);
             format!(
                 "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out}) (({alias}.at {escaped_r}).{name}{out}))"
             )
         }
+        None if !fast => format!("({alias}.tip.{name}{out})"),
         None => format!(
             "(_denFast ({alias}.fast.tip.\"{name}\"{out}) ({alias}.tip.{name}{out}))"
         ),
