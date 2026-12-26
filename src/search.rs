@@ -56,10 +56,16 @@ pub fn parse_nix_search(json_text: &str, alias: &str) -> Result<Vec<Hit>, String
         .collect())
 }
 
-/// `mvs query search --json` emits an array of `{ "attr"|"name", "version", "status" }` objects.
+/// `mvs query search --json` emits `{ "matches": [{ "attr", "version", "gone": bool, ... }], ... }`.
+/// A bare array of the same items is also accepted. `gone` maps to `status`: false is `current`, true is `gone`.
 pub fn parse_mvs_search(json_text: &str, alias: &str) -> Result<Vec<Hit>, String> {
-    let items: Vec<Value> =
-        serde_json::from_str(json_text).map_err(|e| format!("unparseable mvs search output: {e}"))?;
+    let root: Value = serde_json::from_str(json_text).map_err(|e| format!("unparseable mvs search output: {e}"))?;
+    let items = match &root {
+        Value::Object(obj) => obj.get("matches").and_then(Value::as_array),
+        Value::Array(arr) => Some(arr),
+        _ => None,
+    }
+    .ok_or("unparseable mvs search output: no matches array")?;
     Ok(items
         .iter()
         .map(|item| {
@@ -73,10 +79,21 @@ pub fn parse_mvs_search(json_text: &str, alias: &str) -> Result<Vec<Hit>, String
                 attr,
                 version: str_field(item, "version"),
                 extra_key: "status",
-                extra: str_field(item, "status"),
+                extra: mvs_status(item),
             }
         })
         .collect())
+}
+
+fn mvs_status(item: &Value) -> String {
+    if let Some(status) = item.get("status").and_then(Value::as_str) {
+        return status.to_string();
+    }
+    match item.get("gone").and_then(Value::as_bool) {
+        Some(true) => "gone".to_string(),
+        Some(false) => "current".to_string(),
+        None => String::new(),
+    }
 }
 
 /// Drops the flake prefix and `legacyPackages.<system>.` so `nixpkgs#legacyPackages.x86_64-linux.ripgrep` becomes `ripgrep`.
@@ -134,9 +151,11 @@ mod tests {
 
     #[test]
     fn mvs_hits_become_alias_refs() {
-        let raw = r#"[{"attr":"ripgrep","version":"16.0.0","status":"current"}]"#;
+        let raw = r#"{"matches":[{"attr":"ripgrep","date":"2026-12-16","gone":false,"label":"x","version":"16.0.0"}],"pattern":"ripgrep","truncated":false}"#;
         let hits = parse_mvs_search(raw, "nx").unwrap();
         assert_eq!(hits[0].reference(), "nx.ripgrep");
+        assert_eq!(hits[0].version, "16.0.0");
+        assert_eq!(hits[0].extra, "current");
         let json: Value = serde_json::from_str(&render_json(&hits)).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["matches"][0]["ref"], "nx.ripgrep");
@@ -144,6 +163,16 @@ mod tests {
         assert_eq!(json["matches"][0]["attr"], "ripgrep");
         assert_eq!(json["matches"][0]["version"], "16.0.0");
         assert_eq!(json["matches"][0]["status"], "current");
+    }
+
+    #[test]
+    fn mvs_gone_flag_maps_to_status_and_bare_array_still_parses() {
+        let raw = r#"{"matches":[{"attr":"old","version":"1","gone":true},{"attr":"live","version":"2","gone":false}]}"#;
+        let hits = parse_mvs_search(raw, "nx").unwrap();
+        assert_eq!(hits[0].extra, "gone");
+        assert_eq!(hits[1].extra, "current");
+        let bare = parse_mvs_search(r#"[{"attr":"fd","version":"10","status":"old"}]"#, "nx").unwrap();
+        assert_eq!(bare[0].extra, "old");
     }
 
     #[test]
@@ -160,7 +189,7 @@ mod tests {
     #[test]
     fn plain_output_is_one_ref_per_line() {
         let hits = parse_mvs_search(
-            r#"[{"attr":"ripgrep","version":"1"},{"attr":"ripgrep-all","version":"2"}]"#,
+            r#"{"matches":[{"attr":"ripgrep","version":"1"},{"attr":"ripgrep-all","version":"2"}]}"#,
             "nx",
         )
         .unwrap();
@@ -170,7 +199,7 @@ mod tests {
     #[test]
     fn table_puts_ref_first_and_aligns_columns() {
         let hits = parse_mvs_search(
-            r#"[{"attr":"ripgrep","version":"16.0.0","status":"current"},{"attr":"fd","version":"10","status":"old"}]"#,
+            r#"{"matches":[{"attr":"ripgrep","version":"16.0.0","gone":false},{"attr":"fd","version":"10","status":"old"}]}"#,
             "nx",
         )
         .unwrap();
@@ -180,6 +209,7 @@ mod tests {
     #[test]
     fn unparseable_output_is_an_error() {
         assert!(parse_mvs_search("not json", "nx").is_err());
+        assert!(parse_mvs_search(r#"{"pattern":"x"}"#, "nx").is_err());
         assert!(parse_nix_search("[]", "nixpkgs").is_err());
     }
 
