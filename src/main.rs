@@ -346,6 +346,15 @@ enum ShellCmd {
     Completions { shell: ShellKind },
 }
 
+/// Removes `out` only when it is a symlink; errors on any other existing file type.
+fn clear_link_target(out: &Path) -> Result<(), String> {
+    match out.symlink_metadata() {
+        Err(_) => Ok(()),
+        Ok(m) if m.file_type().is_symlink() => fs::remove_file(out).map_err(|e| format!("{}: {e}", out.display())),
+        Ok(_) => Err(format!("{} exists and is not a symlink; refusing to overwrite", out.display())),
+    }
+}
+
 /// Builds the merged profile and points `out` at the resulting store path.
 fn build_and_link(merged: &DenManifest, root: Option<&Path>, out: &Path) -> Result<String, (u8, String)> {
     let sp = match build_profile(merged, root) {
@@ -353,9 +362,7 @@ fn build_and_link(merged: &DenManifest, root: Option<&Path>, out: &Path) -> Resu
         Ok(None) => return Err((1, "empty profile (no packages or den.nix)".to_string())),
         Err(e) => return Err((2, e)),
     };
-    if out.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(out);
-    }
+    clear_link_target(out).map_err(|e| (1, e))?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&sp, out).map_err(|e| (1, format!("{}: {e}", out.display())))?;
     Ok(sp)
@@ -427,6 +434,16 @@ fn print_hits(hits: &[Hit], json: bool) {
     } else {
         print!("{}", render_plain(hits));
     }
+}
+
+/// `.den` dir as an absolute path, so it stays valid when a child runs with `current_dir(base_dir)`.
+fn abs_den_dir(root: Option<&Path>) -> PathBuf {
+    let d = den_dir(root);
+    std::path::absolute(&d).unwrap_or(d)
+}
+
+fn justfile_path(root: Option<&Path>) -> PathBuf {
+    abs_den_dir(root).join("justfile")
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -674,8 +691,7 @@ fn main() -> ExitCode {
         },
         Domain::Trust { cmd: TrustCmd::Revoke } => {
             let Some(manifest) = target_path else {
-                eprintln!("error: no target den.toml");
-                return ExitCode::from(1);
+                return emit_err(json, "no target den.toml", 1);
             };
             let removed = match revoke_allow(&manifest) {
                 Ok(r) => r,
@@ -734,10 +750,9 @@ fn main() -> ExitCode {
             let base_dir = den_dir(root.as_deref());
             for rel in [".gc-root", ".cache"] {
                 let p = base_dir.join(rel);
-                if p.exists() {
+                if p.symlink_metadata().is_ok() {
                     if let Err(e) = fs::remove_file(&p) {
-                        eprintln!("error removing {}: {e}", p.display());
-                        return ExitCode::from(1);
+                        return emit_err(json, &format!("removing {}: {e}", p.display()), 1);
                     }
                 }
             }
@@ -760,6 +775,7 @@ fn main() -> ExitCode {
                 return emit_err(json, &e.to_string(), 3);
             }
             let base = search::strip_pkg_selector(&package);
+            let mut mv_select: Option<String> = None;
             let attr = match crate::nix::split_pkg_ref(base) {
                 Some((alias, name)) => {
                     let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -769,15 +785,26 @@ fn main() -> ExitCode {
                     let Some(url) = inputs.get(alias) else {
                         return emit_err(json, &format!("unknown input '{alias}' in '{package}'; see 'den input list'"), 1);
                     };
-                    if search::is_multiverse_url(url) {
-                        format!("{url}#multiverse.{}.tip.{name}", search::system_attr())
+                    let url = nix::locked_input_url(root.as_deref(), alias).unwrap_or_else(|| url.clone());
+                    if search::is_multiverse_url(&url) {
+                        let expr = match nix::pkg_expr(&package, "m", name, search::pkg_selector_rev(&package), true) {
+                            Ok(e) => e,
+                            Err(e) => return emit_err(json, &e, 1),
+                        };
+                        mv_select = Some(expr);
+                        format!("{url}#multiverse.{}", search::system_attr())
                     } else {
                         format!("{url}#{name}")
                     }
                 }
                 None => format!("nixpkgs#{base}"),
             };
-            let apply = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; meta = p.meta or {}; }";
+            let inner = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; meta = p.meta or {}; }";
+            let apply = match &mv_select {
+                Some(sel) => format!("m: ({inner}) ({sel})"),
+                None => inner.to_string(),
+            };
+            let apply = apply.as_str();
             let out = match Command::new("nix").args(["eval", "--json", "--apply", apply, &attr]).output() {
                 Ok(o) => o,
                 Err(e) => return emit_err(json, &e.to_string(), 1),
@@ -860,8 +887,7 @@ fn main() -> ExitCode {
         }
         Domain::Env { cmd: EnvCmd::Edit } => {
             let Some(p) = target_path else {
-                eprintln!("error: no target den.toml");
-                return ExitCode::from(1);
+                return emit_err(json, "no target den.toml", 1);
             };
             let editor = env::var("EDITOR").ok().filter(|e| !e.trim().is_empty()).unwrap_or_else(|| "vi".to_string());
             let status = Command::new("sh")
@@ -1044,7 +1070,7 @@ fn main() -> ExitCode {
                     println!("set -gx {k} {};", shell_quote(v));
                 }
                 if let Some(ref hook) = merged.hooks.on_enter {
-                    println!("{hook}");
+                    println!("sh -c {};", shell_quote(hook));
                 }
             } else {
                 for (k, v) in &env_map {
@@ -1083,6 +1109,19 @@ fn main() -> ExitCode {
             let Some(p) = target_path else {
                 return emit_err(json, "no target den.toml", 1);
             };
+            if package.starts_with('-') {
+                return emit_err(json, &format!("invalid package '{package}'"), 1);
+            }
+            let pkg_base = search::strip_pkg_selector(&package);
+            if let Some((alias, _)) = nix::split_pkg_ref(pkg_base) {
+                let inputs = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(trust_root.as_deref())) {
+                    Ok((_, m, _)) => m.inputs,
+                    Err(e) => return emit_err(json, &e, 1),
+                };
+                if alias != "pkgs" && !inputs.contains_key(alias) {
+                    return emit_err(json, &format!("unknown input '{alias}' in '{package}'; see 'den input list'"), 1);
+                }
+            }
             let trusted = was_trusted(&p);
             match add_package_preserving_comments(&p, &package) {
                 Ok(added) => {
@@ -1109,8 +1148,7 @@ fn main() -> ExitCode {
         }
         Domain::Pkg { cmd: PkgCmd::Remove { package } } => {
             let Some(p) = target_path else {
-                eprintln!("error: no target den.toml");
-                return ExitCode::from(1);
+                return emit_err(json, "no target den.toml", 1);
             };
             let trusted = was_trusted(&p);
             match remove_package_preserving_comments(&p, &package) {
@@ -1128,10 +1166,9 @@ fn main() -> ExitCode {
                             println!("{} {package} from {}", green("removed"), p.display());
                         }
                     } else {
-                        eprintln!("{package} not found in {}", p.display());
-                        return ExitCode::from(1);
+                        eprintln!("den: {package} not found in {}", p.display());
                     }
-                    ExitCode::SUCCESS
+                    if removed { ExitCode::SUCCESS } else { ExitCode::from(1) }
                 }
                 Err(e) => {
                     emit_err(json, &e.to_string(), 1)
@@ -1141,9 +1178,14 @@ fn main() -> ExitCode {
         Domain::Input { cmd } => match cmd {
             InputCmd::Add { alias, url } => {
                 let Some(p) = target_path else {
-                    eprintln!("error: no target den.toml");
-                    return ExitCode::from(1);
+                    return emit_err(json, "no target den.toml", 1);
                 };
+                if alias.is_empty() || alias.starts_with('-') || !nix::is_valid_nix_ident(&alias) {
+                    return emit_err(json, &format!("invalid input alias '{alias}'"), 1);
+                }
+                if url.trim().is_empty() || url.starts_with('-') {
+                    return emit_err(json, &format!("invalid input URL '{url}'"), 1);
+                }
                 let trusted = was_trusted(&p);
                 if let Err(e) = add_input_preserving_comments(&p, &alias, &url) {
                     return emit_err(json, &e.to_string(), 1);
@@ -1158,8 +1200,7 @@ fn main() -> ExitCode {
             }
             InputCmd::Remove { alias } => {
                 let Some(p) = target_path else {
-                    eprintln!("error: no target den.toml");
-                    return ExitCode::from(1);
+                    return emit_err(json, "no target den.toml", 1);
                 };
                 let trusted = was_trusted(&p);
                 match remove_input_preserving_comments(&p, &alias) {
@@ -1173,8 +1214,7 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                     Ok(false) => {
-                        eprintln!("input '{alias}' not found in {}", p.display());
-                        ExitCode::from(1)
+                        emit_err(json, &format!("input '{alias}' not found in {}", p.display()), 1)
                     }
                     Err(e) => {
                         emit_err(json, &e.to_string(), 1)
@@ -1236,7 +1276,7 @@ fn main() -> ExitCode {
                     return match check_lock(&merged, root.as_deref(), trusted) {
                         Ok(missing) if missing.is_empty() => {
                             if json {
-                                println!("{}", json!({ "schema_version": 1, "ok": true, "missing": [] }));
+                                println!("{}", json!({ "schema_version": 1, "ok": true, "missing": [], "issues": [] }));
                             } else {
                                 println!("{} den.lock is up to date", green("ok"));
                             }
@@ -1244,9 +1284,9 @@ fn main() -> ExitCode {
                         }
                         Ok(missing) => {
                             if json {
-                                println!("{}", json!({ "schema_version": 1, "ok": false, "missing": missing }));
+                                println!("{}", json!({ "schema_version": 1, "ok": false, "missing": missing, "issues": missing }));
                             } else {
-                                eprintln!("den: den.lock is missing inputs: {}", missing.join(", "));
+                                eprintln!("den: den.lock issues: {}", missing.join(", "));
                             }
                             ExitCode::from(1)
                         }
@@ -1290,9 +1330,9 @@ fn main() -> ExitCode {
                     .collect();
                 println!("{}", json!({ "schema_version": 1, "hub_envs": hub_envs }));
             } else if std::io::stdout().is_terminal() {
-                print!("{}", hub::render_envs_table(&[], &hubs));
+                print!("{}", hub::render_envs_table(&hubs));
             } else {
-                print!("{}", hub::render_envs_plain(&[], &hubs));
+                print!("{}", hub::render_envs_plain(&hubs));
             }
             ExitCode::SUCCESS
         }
@@ -1343,7 +1383,7 @@ fn main() -> ExitCode {
                         println!("set -e {k};");
                     }
                     if let Some(hook) = on_leave {
-                        println!("{hook}");
+                        println!("sh -c {};", shell_quote(hook));
                     }
                 }
                 _ => {
@@ -1382,7 +1422,7 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let secretspec_file = den_dir(root.as_deref()).join("secretspec.toml");
+            let secretspec_file = abs_den_dir(root.as_deref()).join("secretspec.toml");
             let mut c = if secretspec_file.exists() {
                 let mut sc = Command::new("secretspec");
                 sc.arg("-c")
@@ -1432,7 +1472,7 @@ fn main() -> ExitCode {
                 eprintln!("den: specify a service name or --build");
                 return ExitCode::from(1);
             };
-            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            let pc_file = abs_den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
             pc.args(["process", "logs", &svc, "-f"]).arg(&pc_file).current_dir(base_dir);
             if follow {
@@ -1481,7 +1521,7 @@ fn main() -> ExitCode {
                     }
                 };
             }
-            let just_file = den_dir(root.as_deref()).join("justfile");
+            let just_file = justfile_path(root.as_deref());
             match Command::new("just")
                 .arg("-f")
                 .arg(&just_file)
@@ -1516,7 +1556,7 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            let pc_file = abs_den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
                 .args(["up", "-D", "-f"])
                 .arg(&pc_file)
@@ -1532,7 +1572,7 @@ fn main() -> ExitCode {
         }
         Domain::Svc { cmd: SvcCmd::Ps } => {
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            let pc_file = abs_den_dir(root.as_deref()).join("process-compose.yaml");
             let mut pc = Command::new("process-compose");
             pc.args(["process", "list", "-f"]).arg(&pc_file).current_dir(base_dir);
             if json {
@@ -1548,7 +1588,7 @@ fn main() -> ExitCode {
                 return emit_err(json, &e.to_string(), 3);
             }
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
-            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            let pc_file = abs_den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
                 .args(["down", "-f"])
                 .arg(&pc_file)
@@ -1758,7 +1798,7 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let pc_file = den_dir(root.as_deref()).join("process-compose.yaml");
+            let pc_file = abs_den_dir(root.as_deref()).join("process-compose.yaml");
             match Command::new("process-compose")
                 .arg("-f")
                 .arg(&pc_file)
@@ -1792,7 +1832,7 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let secretspec_file = den_dir(root.as_deref()).join("secretspec.toml");
+            let secretspec_file = abs_den_dir(root.as_deref()).join("secretspec.toml");
             let mut cmd = Command::new("secretspec");
             if secretspec_file.exists() {
                 cmd.arg("-c").arg(&secretspec_file);
@@ -1810,6 +1850,7 @@ fn main() -> ExitCode {
             }
         }
         Domain::Task { cmd: cmd @ (TaskCmd::Exec { .. } | TaskCmd::List) } => {
+            let list = matches!(cmd, TaskCmd::List);
             let args = match cmd {
                 TaskCmd::Exec { args } => args,
                 _ => vec!["--list".to_string()],
@@ -1824,6 +1865,38 @@ fn main() -> ExitCode {
                 }
             };
             let base_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
+            let just_file = justfile_path(root.as_deref());
+            let has_just = just_file.exists();
+            if list {
+                let scripts: Vec<&String> = merged.scripts.keys().collect();
+                let mut recipes: Vec<String> = Vec::new();
+                if has_just {
+                    match Command::new("just").arg("-f").arg(&just_file).arg("--summary").current_dir(base_dir).output() {
+                        Ok(o) if o.status.success() => {
+                            recipes = String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_string).collect();
+                        }
+                        Ok(o) => return emit_err(json, String::from_utf8_lossy(&o.stderr).trim(), 1),
+                        Err(e) => return emit_err(json, &e.to_string(), 1),
+                    }
+                }
+                if json {
+                    println!("{}", json!({ "schema_version": 1, "scripts": scripts, "recipes": recipes }));
+                } else {
+                    if !scripts.is_empty() {
+                        println!("scripts:");
+                        for n in &scripts {
+                            println!("    {n}");
+                        }
+                    }
+                    if !recipes.is_empty() {
+                        println!("recipes:");
+                        for n in &recipes {
+                            println!("    {n}");
+                        }
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             let host = worktree_den_host(root.as_deref());
             let store_path = match build_profile(&merged, root.as_deref()) {
                 Ok(sp) => sp,
@@ -1832,7 +1905,6 @@ fn main() -> ExitCode {
                 }
             };
             let env_map = build_env(&merged, &host, store_path.as_deref());
-            let just_file = den_dir(root.as_deref()).join("justfile");
             match Command::new("just")
                 .arg("-f")
                 .arg(&just_file)
@@ -1934,8 +2006,8 @@ fn main() -> ExitCode {
                 Err(e) => return emit_err(json, &e, 2),
             };
             let result = root.as_deref().unwrap_or_else(|| Path::new(".")).join("result");
-            if result.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&result);
+            if let Err(e) = clear_link_target(&result) {
+                return emit_err(json, &e, 1);
             }
             #[cfg(unix)]
             if let Err(e) = std::os::unix::fs::symlink(&stream_script, &result) {
@@ -2097,6 +2169,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_link_target_only_removes_symlinks() {
+        let d = std::env::temp_dir().join(format!("den-clear-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dir")).unwrap();
+        fs::write(d.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", d.join("link")).unwrap();
+        assert!(clear_link_target(&d.join("link")).is_ok());
+        assert!(d.join("link").symlink_metadata().is_err());
+        assert!(clear_link_target(&d.join("missing")).is_ok());
+        assert!(clear_link_target(&d.join("file")).is_err());
+        assert!(clear_link_target(&d.join("dir")).is_err());
+        assert!(d.join("file").exists() && d.join("dir").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
     use crate::manifest::{merge_layer, DenManifest, Provenance};
     use crate::nix::{extract_locked_url, is_valid_nix_ident, nix_str_escape, split_pkg_ref};
     use crate::shell::{is_valid_env_key, is_valid_service_name, stable_hash_hex};

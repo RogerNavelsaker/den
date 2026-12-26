@@ -106,9 +106,10 @@ pub fn repo_manifest_path() -> Option<PathBuf> {
     None
 }
 
-pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
-    let allow_file = allow_file_path()?;
-    let content = fs::read_to_string(allow_file).ok()?;
+pub fn named_env_matches(target: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let Some(allow_file) = allow_file_path() else { return found };
+    let Ok(content) = fs::read_to_string(allow_file) else { return found };
     for line in content.lines() {
         let path_str = line.split('\t').next().unwrap_or(line).trim();
         if path_str.is_empty() {
@@ -129,11 +130,15 @@ pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
             .and_then(|m| m.name)
             .map(|n| n == target)
             .unwrap_or(false);
-        if name_match || dir_match {
-            return Some(root.to_path_buf());
+        if (name_match || dir_match) && !found.iter().any(|f| f == root) {
+            found.push(root.to_path_buf());
         }
     }
-    None
+    found
+}
+
+pub fn resolve_named_env(target: &str) -> Option<PathBuf> {
+    named_env_matches(target).into_iter().next()
 }
 
 /// A bare `-r <name>` must be an existing path or a named allowed env; anything else is a typo.
@@ -142,7 +147,15 @@ pub fn validate_repo_arg(repo: Option<&Path>) -> Result<(), String> {
         return Ok(());
     };
     let s = r.to_string_lossy();
-    if r.exists() || s.contains('/') || s.starts_with('.') || resolve_named_env(&s).is_some() {
+    if r.exists() || s.contains('/') || s.starts_with('.') {
+        return Ok(());
+    }
+    let matches = named_env_matches(&s);
+    if matches.len() > 1 {
+        let list: Vec<String> = matches.iter().map(|m| m.display().to_string()).collect();
+        return Err(format!("--repo '{s}' is ambiguous; matches: {}; pass a path instead", list.join(", ")));
+    }
+    if !matches.is_empty() {
         return Ok(());
     }
     Err(format!("--repo '{s}' is neither an existing path nor a named den environment (see 'den trust list')"))
@@ -922,12 +935,21 @@ pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<boo
     if arr.iter().any(|v| v.as_str() == Some(package)) {
         return Ok(false);
     }
+    let was_empty = arr.is_empty();
+    let multiline = arr
+        .iter()
+        .any(|v| v.decor().prefix().and_then(|p| p.as_str()).is_some_and(|p| p.contains('\n')));
     arr.push(package);
-    for item in arr.iter_mut() {
-        item.decor_mut().set_prefix("\n  ");
+    // Only style the new item; existing items keep their comments and decor.
+    if was_empty || multiline {
+        if let Some(last) = arr.iter_mut().last() {
+            last.decor_mut().set_prefix("\n  ");
+        }
     }
-    arr.set_trailing("\n");
-    arr.set_trailing_comma(true);
+    if was_empty {
+        arr.set_trailing("\n");
+        arr.set_trailing_comma(true);
+    }
     fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
 }

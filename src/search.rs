@@ -37,6 +37,12 @@ pub fn strip_pkg_selector(p: &str) -> &str {
     p.split('@').next().unwrap_or(p)
 }
 
+/// The `@rev` / `@daysBehind:..` selector of a package ref, if any (without any `^output`).
+pub fn pkg_selector_rev(p: &str) -> Option<&str> {
+    let p = p.split('^').next().unwrap_or(p);
+    p.split_once('@').map(|(_, r)| r).filter(|r| !r.is_empty())
+}
+
 #[derive(Debug, PartialEq)]
 pub struct PkgInfo {
     pub version: String,
@@ -136,12 +142,13 @@ fn mvs_status(item: &Value) -> String {
     }
 }
 
-/// Drops the flake prefix and `legacyPackages.<system>.` so `nixpkgs#legacyPackages.x86_64-linux.ripgrep` becomes `ripgrep`.
+/// Drops the flake prefix and `legacyPackages.<system>.` / `packages.<system>.` so
+/// `nixpkgs#legacyPackages.x86_64-linux.ripgrep` becomes `ripgrep`.
 fn nix_attr(key: &str) -> String {
     let path = key.rsplit_once('#').map_or(key, |(_, p)| p);
     let mut parts = path.split('.');
     match parts.next() {
-        Some("legacyPackages") => {
+        Some("legacyPackages" | "packages") => {
             parts.next();
             parts.collect::<Vec<_>>().join(".")
         }
@@ -242,6 +249,19 @@ mod tests {
         assert_eq!(json["matches"][0]["ref"], "nixpkgs.ripgrep");
         assert_eq!(json["matches"][0]["description"], "fast grep");
         assert!(json["matches"][0].get("status").is_none());
+    }
+
+    #[test]
+    fn nix_hits_strip_packages_system_prefix() {
+        assert_eq!(nix_attr("self#packages.x86_64-linux.tool"), "tool");
+        assert_eq!(nix_attr("self#packages.x86_64-linux.sub.tool"), "sub.tool");
+    }
+
+    #[test]
+    fn selector_rev_is_extracted() {
+        assert_eq!(pkg_selector_rev("nx.hello@abc1234^dev"), Some("abc1234"));
+        assert_eq!(pkg_selector_rev("nx.hello^dev"), None);
+        assert_eq!(pkg_selector_rev("nx.hello"), None);
     }
 
     #[test]

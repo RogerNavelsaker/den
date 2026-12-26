@@ -102,6 +102,13 @@ fn extract_original_url(meta_json: &str) -> Option<String> {
         .or_else(|| extract_locked_url(meta_json))
 }
 
+/// Locked URL for `alias` recorded in `<root>/.den/den.lock`, if any.
+pub fn locked_input_url(root: Option<&Path>, alias: &str) -> Option<String> {
+    let raw = fs::read_to_string(crate::manifest::den_dir(root).join("den.lock")).ok()?;
+    let locked: BTreeMap<String, String> = toml::from_str(&raw).ok()?;
+    locked.get(alias).and_then(|m| extract_locked_url(m))
+}
+
 pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<String> {
     let base_dir = den_dir(root);
     let cache_file = base_dir.join(".cache");
@@ -137,7 +144,7 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// Renders the Nix attribute expression for one `<input>.<pkg>[@<rev>]` selector.
 /// `@rev` / `@daysBehind:` pins are only valid on multiverse inputs; on any other
 /// input they are rejected instead of silently installing the tip.
-fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
+pub(crate) fn pkg_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool) -> Result<String, String> {
     if !is_mv {
         if let Some(r) = rev {
             return Err(format!(
@@ -375,25 +382,6 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>) -> Result<(std::pa
             }
         }
     }
-    if !merged.packages.is_empty() {
-        let mut solve = Command::new("mvs");
-        solve.arg("solve");
-        for p in &merged.packages {
-            let base = p.split('^').next().unwrap_or(p);
-            let pkg_ref = base.split('@').next().unwrap_or(base);
-            if let Some((_, name)) = split_pkg_ref(pkg_ref) {
-                solve.arg(name);
-            }
-        }
-        if let Ok(out) = solve.output() {
-            if out.status.success() {
-                locked.insert(
-                    "mvs_solve".to_string(),
-                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                );
-            }
-        }
-    }
     locked.insert(
         "packages_hash".to_string(),
         crate::shell::stable_hash_hex(merged.packages.join("\n").as_bytes()),
@@ -497,7 +485,6 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
             continue;
         }
         if k != "nixpkgs"
-            && k != "mvs_solve"
             && k != "packages_hash"
             && !k.starts_with("url:")
             && !merged.inputs.contains_key(k)
