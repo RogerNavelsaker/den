@@ -68,6 +68,7 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
         Some((b, r)) => (b, Some(r).filter(|r| !r.is_empty())),
         None => (base, None),
     };
+    if pkg_ref.starts_with("pkgs.") { return Err("pkgs.* package references are unsupported; use a configured input or an unqualified name".into()); }
     let qualified = crate::nix::split_pkg_ref(pkg_ref).filter(|(a, _)| inputs.contains_key(*a));
     let mv_alias = inputs.values().any(|u| is_multiverse_url(u)).then(|| multiverse_alias(inputs));
     let (alias, name) = match (qualified, &mv_alias) {
@@ -79,6 +80,14 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
             return Err(format!("unknown input '{a}' in '{package}'; see 'den input list'"));
         }
     };
+    if alias.as_deref().is_some_and(|a| !crate::nix::is_valid_nix_ident(a))
+        || !name.split('.').all(crate::nix::is_valid_nix_ident)
+        || output.is_some_and(|o| !crate::nix::is_valid_nix_ident(o)) {
+        return Err(format!("invalid package identifier in '{package}'"));
+    }
+    if rev.is_some() && alias.as_ref().is_none_or(|a| !is_multiverse_url(&inputs[a])) {
+        return Err(format!("cannot pin revision on non-multiverse package '{package}'"));
+    }
     if name.is_empty() {
         return Err(format!("empty package name in '{package}'"));
     }
@@ -401,6 +410,14 @@ mod tests {
         let inputs = BTreeMap::from([("nx".to_string(), "github:x/multiverse".to_string())]);
         assert_eq!(plan_run("nx.hello^dev", &inputs).unwrap().mvs_spec, None);
         assert_eq!(plan_run("nx.hello@daysBehind:3:2026-01-02", &inputs).unwrap().mvs_spec, None);
+    }
+
+    #[test]
+    fn run_rejects_invalid_identifiers_and_non_multiverse_revisions() {
+        let inputs = BTreeMap::from([("nixpkgs".to_string(), "github:NixOS/nixpkgs".to_string())]);
+        for package in ["hello@abc", "nixpkgs.hello@abc", "nixpkgs.hello;evil", "nixpkgs.hello^bad!", "pkgs.hello"] {
+            assert!(plan_run(package, &inputs).is_err(), "{package}");
+        }
     }
 
     #[test]

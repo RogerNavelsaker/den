@@ -267,3 +267,101 @@ fn deactivate_removes_activated_path_entry() {
     assert!(o.contains("export PATH='/usr/bin'") || o.contains("export PATH=/usr/bin"), "{o}");
     assert!(o.contains("unset DEN_PATH_ADDED"), "{o}");
 }
+
+#[test]
+fn service_logs_passes_configuration_before_subcommand() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("logs-args", "packages = []\n");
+    let bin = sb.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("process-compose");
+    fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_den"))
+        .args(["svc", "logs", "web", "--follow"]).current_dir(sb.path("work/repo"))
+        .env("HOME", sb.path("home")).env("PATH", bin).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lines: Vec<_> = stdout(&out).lines().map(str::to_string).collect();
+    assert_eq!(lines[0], "-f");
+    assert!(lines[1].ends_with(".den/process-compose.yaml"));
+    assert_eq!(&lines[2..], ["process", "logs", "web", "--follow"]);
+}
+
+#[test]
+fn fish_path_and_recorded_keys_survive_manifest_changes() {
+    let sb = Sandbox::new("fish-path-keys", "packages = []\n[env]\nPATH = '/first:/second'\nFOO = 'x'\n");
+    sb.allow("work/repo");
+    let out = sb.den(&["env", "activate", "--shell", "fish"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("set -gx PATH '/first' '/second';"), "{}", stdout(&out));
+    let out = Command::new(env!("CARGO_BIN_EXE_den"))
+        .args(["env", "deactivate", "--shell", "fish"]).current_dir(sb.path("work/repo"))
+        .env("HOME", sb.path("home")).env("DEN_KEYS", "OLD:PATH").output().unwrap();
+    assert!(stdout(&out).contains("set -e OLD;"));
+    assert!(!stdout(&out).contains("set -e PATH;"));
+}
+
+#[test]
+fn locked_run_uses_the_locked_multiverse_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("locked-run", "packages = []\n[inputs]\nnx = 'github:o/multiverse'\n");
+    let bin = sb.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("nix");
+    let log = sb.path("nix-args");
+    fs::write(&exe, format!("#!/bin/sh\nif [ \"$1\" = flake ]; then echo '{{\"locked\":{{\"url\":\"github:o/multiverse/abc\",\"rev\":\"abc\"}}}}'; else printf '%s\\n' \"$@\" > '{}'; fi\n", log.display())).unwrap();
+    fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    sb.allow("work/repo");
+    let invoke = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_den"))
+        .args(args).current_dir(sb.path("work/repo")).env("HOME", sb.path("home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env_remove("DEN_DEFAULT_MANIFEST").output().unwrap();
+    let lock = invoke(&["input", "lock"]);
+    assert!(lock.status.success(), "{}", stderr(&lock));
+    let out = invoke(&["--locked", "pkg", "run", "nx.hello"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let args = fs::read_to_string(log).unwrap();
+    assert!(args.contains("github:o/multiverse/abc#mvs\n"), "{args}");
+    assert!(args.contains("run\nhello\n"), "{args}");
+}
+
+#[test]
+fn default_rejects_malformed_config_without_overwriting_it() {
+    let sb = Sandbox::new("bad-config", "packages = []\n");
+    let cfg = sb.path("home/.config/den/config.toml");
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    fs::write(&cfg, "[broken\n").unwrap();
+    let out = sb.den(&["--json", "env", "default", "."]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(cfg).unwrap(), "[broken\n");
+    assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok() || serde_json::from_slice::<serde_json::Value>(&out.stderr).is_ok());
+}
+
+#[test]
+fn locked_hub_pull_checks_pulled_lock_before_build() {
+    let sb = Sandbox::new("hub-locked-pull", "packages = []\n");
+    let entry = sb.path("hub/demo");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("den.toml"), "packages = []\n").unwrap();
+    let target = format!("{}:demo", sb.path("hub").display());
+    let out = sb.den(&["--locked", "hub", "pull", &target, "--force", "--allow"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--locked failed"), "{}", stderr(&out));
+    assert!(sb.path("work/repo/.den/den.toml").exists());
+}
+
+#[test]
+fn lock_rejects_failed_and_unpinned_nix_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, script) in [("failed", "#!/bin/sh\nexit 1\n"), ("unpinned", "#!/bin/sh\necho '{\"locked\":{\"url\":\"github:o/r\"}}'\n")] {
+        let sb = Sandbox::new(name, "packages = []\n");
+        sb.allow("work/repo");
+        let bin = sb.path("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("nix");
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = den_with_nix(&sb, &bin, &["input", "lock"]);
+        assert!(!out.status.success(), "{name}");
+        assert!(!sb.path("work/repo/.den/den.lock").exists());
+    }
+}
