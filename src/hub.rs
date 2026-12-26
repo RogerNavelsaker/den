@@ -357,13 +357,9 @@ fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String>
     Ok(())
 }
 
-/// Piped stdout: local env paths, then `<hub-alias>.<env>` refs, one per line.
-pub fn render_envs_plain(local: &[String], hubs: &[HubEnv]) -> String {
+/// Piped stdout: `<hub-alias>.<env>` refs, one per line.
+pub fn render_envs_plain(hubs: &[HubEnv]) -> String {
     let mut out = String::new();
-    for p in local {
-        out.push_str(p);
-        out.push('\n');
-    }
     for h in hubs {
         out.push_str(&h.reference());
         out.push('\n');
@@ -371,12 +367,9 @@ pub fn render_envs_plain(local: &[String], hubs: &[HubEnv]) -> String {
     out
 }
 
-/// TTY stdout: each line tagged `local` or `hub` so `<hub-alias>.<env>` can be copied into `include` or `den hub pull`.
-pub fn render_envs_table(local: &[String], hubs: &[HubEnv]) -> String {
+/// TTY stdout: each line tagged `hub` so `<hub-alias>.<env>` can be copied into `include` or `den hub pull`.
+pub fn render_envs_table(hubs: &[HubEnv]) -> String {
     let mut out = String::new();
-    for p in local {
-        out.push_str(&format!("local  {p}\n"));
-    }
     for h in hubs {
         out.push_str(&format!("hub    {}\n", h.reference()));
     }
@@ -623,18 +616,16 @@ mod tests {
     }
 
     #[test]
-    fn envs_plain_output_lists_local_then_hub_refs() {
-        let local = vec!["/repo/.den/den.toml".to_string()];
+    fn envs_plain_output_lists_hub_refs() {
         let hubs = vec![HubEnv { hub: "site".into(), name: "rust".into() }];
-        assert_eq!(render_envs_plain(&local, &hubs), "/repo/.den/den.toml\nsite.rust\n");
-        assert_eq!(render_envs_plain(&[], &[]), "");
+        assert_eq!(render_envs_plain(&hubs), "site.rust\n");
+        assert_eq!(render_envs_plain(&[]), "");
     }
 
     #[test]
-    fn envs_table_tags_local_and_hub_entries() {
-        let local = vec!["/repo/.den/den.toml".to_string()];
+    fn envs_table_tags_hub_entries() {
         let hubs = vec![HubEnv { hub: "site".into(), name: "rust".into() }];
-        assert_eq!(render_envs_table(&local, &hubs), "local  /repo/.den/den.toml\nhub    site.rust\n");
+        assert_eq!(render_envs_table(&hubs), "hub    site.rust\n");
     }
 
     #[test]
