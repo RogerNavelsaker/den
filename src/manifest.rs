@@ -512,12 +512,28 @@ pub fn build_env(
         let cur_path = env::var("PATH").unwrap_or_default();
         let bin_dir = format!("{sp}/bin");
         if cur_path.is_empty() {
-            out.insert("PATH".to_string(), bin_dir);
+            out.insert("PATH".to_string(), bin_dir.clone());
+            out.insert("DEN_PATH_ADDED".to_string(), bin_dir);
         } else if !cur_path.split(':').any(|p| p == bin_dir) {
             out.insert("PATH".to_string(), format!("{bin_dir}:{cur_path}"));
+            out.insert("DEN_PATH_ADDED".to_string(), bin_dir);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod path_added_tests {
+    use super::*;
+
+    #[test]
+    fn build_env_records_added_path_entry() {
+        let m = DenManifest::default();
+        let env = build_env(&m, "127.0.0.1", Some("/nix/store/x-env"));
+        assert_eq!(env.get("DEN_PATH_ADDED").map(String::as_str), Some("/nix/store/x-env/bin"));
+        assert!(env["PATH"].starts_with("/nix/store/x-env/bin"));
+        assert!(!build_env(&m, "127.0.0.1", None).contains_key("DEN_PATH_ADDED"));
+    }
 }
 
 /// Which trust boundary a check covers.
