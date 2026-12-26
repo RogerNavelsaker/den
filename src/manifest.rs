@@ -187,13 +187,66 @@ pub fn load_manifest_strict(path: &Path) -> Result<DenManifest, String> {
     Ok(m)
 }
 
-pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
-    dst.inputs.extend(src.inputs);
-    dst.envs.extend(src.envs);
+/// Which layer supplied each key in the merged manifest, and every key a later layer overwrote.
+/// Origins are `default`, `include:<spec>`, or `repo`.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Provenance {
+    /// section -> key -> origin of the winning value. Sections: packages, env, scripts, services, inputs, envs, hooks.
+    pub sources: BTreeMap<String, BTreeMap<String, String>>,
+    pub overrides: Vec<Override>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Override {
+    pub section: String,
+    pub key: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl Provenance {
+    fn record(&mut self, section: &str, key: &str, origin: &str, value_changed: bool) {
+        let prev = self
+            .sources
+            .entry(section.to_string())
+            .or_default()
+            .insert(key.to_string(), origin.to_string());
+        if let (Some(from), true) = (prev, value_changed) {
+            self.overrides.push(Override {
+                section: section.to_string(),
+                key: key.to_string(),
+                from,
+                to: origin.to_string(),
+            });
+        }
+    }
+}
+
+fn merge_map(
+    dst: &mut BTreeMap<String, String>,
+    src: BTreeMap<String, String>,
+    section: &str,
+    origin: &str,
+    prov: &mut Provenance,
+) {
+    for (k, v) in src {
+        let changed = dst.get(&k).is_some_and(|prev| *prev != v);
+        prov.record(section, &k, origin, changed);
+        dst.insert(k, v);
+    }
+}
+
+/// Merges one layer into `dst`, recording which `origin` set each key and any cross-layer overrides.
+pub fn merge_layer(dst: &mut DenManifest, src: DenManifest, origin: &str, prov: &mut Provenance) {
+    for pkg in &src.packages {
+        prov.record("packages", pkg, origin, false);
+    }
+    merge_map(&mut dst.inputs, src.inputs, "inputs", origin, prov);
+    merge_map(&mut dst.envs, src.envs, "envs", origin, prov);
     dst.packages.extend(src.packages);
-    dst.env.extend(src.env);
-    dst.scripts.extend(src.scripts);
-    dst.services.extend(src.services);
+    merge_map(&mut dst.env, src.env, "env", origin, prov);
+    merge_map(&mut dst.scripts, src.scripts, "scripts", origin, prov);
+    merge_map(&mut dst.services, src.services, "services", origin, prov);
     dst.cache.substituters.extend(src.cache.substituters);
     dst.cache.cachix.extend(src.cache.cachix);
     dst.cache.trusted_public_keys.extend(src.cache.trusted_public_keys);
@@ -206,11 +259,15 @@ pub fn merge_into(dst: &mut DenManifest, src: DenManifest) {
     if src.options.allow_insecure {
         dst.options.allow_insecure = true;
     }
-    if src.hooks.on_enter.is_some() {
-        dst.hooks.on_enter = src.hooks.on_enter;
+    if let Some(v) = src.hooks.on_enter {
+        let changed = dst.hooks.on_enter.as_ref().is_some_and(|prev| *prev != v);
+        prov.record("hooks", "on_enter", origin, changed);
+        dst.hooks.on_enter = Some(v);
     }
-    if src.hooks.on_leave.is_some() {
-        dst.hooks.on_leave = src.hooks.on_leave;
+    if let Some(v) = src.hooks.on_leave {
+        let changed = dst.hooks.on_leave.as_ref().is_some_and(|prev| *prev != v);
+        prov.record("hooks", "on_leave", origin, changed);
+        dst.hooks.on_leave = Some(v);
     }
 }
 
@@ -258,6 +315,8 @@ fn load_with_includes(
     merged: &mut DenManifest,
     visited: &mut BTreeSet<PathBuf>,
     layers: &mut Vec<(PathBuf, String)>,
+    prov: &mut Provenance,
+    origin: &str,
     is_base: bool,
     fetch: bool,
 ) -> Result<(), String> {
@@ -273,21 +332,25 @@ fn load_with_includes(
             continue;
         };
         if inc_path.exists() {
-            load_with_includes(&inc_path, merged, visited, layers, false, fetch)?;
+            let inc_origin = format!("include:{inc}");
+            load_with_includes(&inc_path, merged, visited, layers, prov, &inc_origin, false, fetch)?;
         } else {
             return Err(format!("{}: included file '{}' not found", path.display(), inc_path.display()));
         }
     }
     layers.push((path.to_path_buf(), label));
-    merge_into(merged, m);
+    merge_layer(merged, m, origin, prov);
     Ok(())
 }
+
+/// Merged manifest plus the source layers and the provenance/override record for each key.
+pub type MergedManifest = (Vec<(PathBuf, String)>, DenManifest, Provenance);
 
 pub fn merged_manifest_strict(
     use_default: bool,
     no_default: bool,
     repo: Option<&Path>,
-) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+) -> Result<MergedManifest, String> {
     merged_manifest_with(use_default, no_default, repo, true)
 }
 
@@ -297,7 +360,7 @@ pub fn merged_manifest_no_fetch(
     use_default: bool,
     no_default: bool,
     repo: Option<&Path>,
-) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+) -> Result<MergedManifest, String> {
     merged_manifest_with(use_default, no_default, repo, false)
 }
 
@@ -306,10 +369,11 @@ fn merged_manifest_with(
     no_default: bool,
     repo: Option<&Path>,
     fetch: bool,
-) -> Result<(Vec<(PathBuf, String)>, DenManifest), String> {
+) -> Result<MergedManifest, String> {
     let mut sources = Vec::new();
     let mut merged = DenManifest::default();
     let mut visited = BTreeSet::new();
+    let mut prov = Provenance::default();
 
     let repo_root = resolve_repo_root(use_default, repo);
     let repo_no_default = if let Some(ref root) = repo_root {
@@ -326,7 +390,7 @@ fn merged_manifest_with(
     if !no_default && !repo_no_default {
         if let Some(def) = default_manifest_path() {
             if def.exists() {
-                load_with_includes(&def, &mut merged, &mut visited, &mut sources, true, fetch)?;
+                load_with_includes(&def, &mut merged, &mut visited, &mut sources, &mut prov, "default", true, fetch)?;
             }
         }
     }
@@ -334,11 +398,11 @@ fn merged_manifest_with(
     if let Some(root) = repo_root {
         let repo_manifest = root.join(".den/den.toml");
         if repo_manifest.exists() {
-            load_with_includes(&repo_manifest, &mut merged, &mut visited, &mut sources, false, fetch)?;
+            load_with_includes(&repo_manifest, &mut merged, &mut visited, &mut sources, &mut prov, "repo", false, fetch)?;
         }
     }
 
-    Ok((sources, merged))
+    Ok((sources, merged, prov))
 }
 
 pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
@@ -1176,5 +1240,73 @@ pub(crate) mod trust_tests {
         // Colon and bare `hub` prefixes are not special; they are plain relative paths.
         assert_eq!(resolve_include(&base, "hub:shared", &envs, true).unwrap(), Some(base.join("hub:shared")));
         assert_eq!(resolve_include(&base, "hub.shared", &envs, true).unwrap(), Some(base.join("hub.shared")));
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_tracks_default_include_repo_layers_and_overrides() {
+        let dir = env::temp_dir().join(format!("den-prov-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("default.toml"),
+            "include = [\"inc.toml\"]\npackages = [\"mv.hello\"]\n[env]\nA = \"default\"\nB = \"default\"\n[hooks]\non_enter = \"echo default\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("inc.toml"), "packages = [\"mv.jq\"]\n[env]\nA = \"include\"\n[scripts]\ns = \"x\"\n").unwrap();
+        fs::write(dir.join("repo.toml"), "packages = [\"mv.ripgrep\"]\n[env]\nA = \"repo\"\n[hooks]\non_enter = \"echo repo\"\n")
+            .unwrap();
+
+        let mut merged = DenManifest::default();
+        let mut layers = Vec::new();
+        let mut prov = Provenance::default();
+        let mut visited = BTreeSet::new();
+        load_with_includes(&dir.join("default.toml"), &mut merged, &mut visited, &mut layers, &mut prov, "default", true, true)
+            .unwrap();
+        load_with_includes(&dir.join("repo.toml"), &mut merged, &mut visited, &mut layers, &mut prov, "repo", false, true)
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let src = |section: &str, key: &str| prov.sources.get(section).and_then(|m| m.get(key)).map(String::as_str);
+        assert_eq!(src("env", "A"), Some("repo"));
+        assert_eq!(src("env", "B"), Some("default"));
+        assert_eq!(src("packages", "mv.hello"), Some("default"));
+        assert_eq!(src("packages", "mv.jq"), Some("include:inc.toml"));
+        assert_eq!(src("packages", "mv.ripgrep"), Some("repo"));
+        assert_eq!(src("scripts", "s"), Some("include:inc.toml"));
+        assert_eq!(src("hooks", "on_enter"), Some("repo"));
+        assert_eq!(merged.env.get("A").map(String::as_str), Some("repo"));
+
+        let overrides: Vec<(&str, &str, &str, &str)> = prov
+            .overrides
+            .iter()
+            .map(|o| (o.section.as_str(), o.key.as_str(), o.from.as_str(), o.to.as_str()))
+            .collect();
+        assert_eq!(
+            overrides,
+            vec![
+                ("env", "A", "include:inc.toml", "default"),
+                ("env", "A", "default", "repo"),
+                ("hooks", "on_enter", "default", "repo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_value_is_not_reported_as_override() {
+        let mut dst = DenManifest::default();
+        let mut prov = Provenance::default();
+        let mut first = DenManifest::default();
+        first.env.insert("A".into(), "same".into());
+        merge_layer(&mut dst, first, "default", &mut prov);
+        let mut second = DenManifest::default();
+        second.env.insert("A".into(), "same".into());
+        merge_layer(&mut dst, second, "repo", &mut prov);
+        assert!(prov.overrides.is_empty());
+        assert_eq!(prov.sources["env"]["A"], "repo");
     }
 }
