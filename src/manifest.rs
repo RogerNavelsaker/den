@@ -487,7 +487,7 @@ pub enum TrustScope {
 /// `trust_policy` in `~/.config/den/config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustPolicy {
-    /// Fail closed until `den allow` (default).
+    /// Fail closed until `den trust allow` (default).
     Strict,
     /// Like `Strict`, but prompt `[y/N]` on interactive TTY commands and allow on yes.
     Prompt,
@@ -678,7 +678,7 @@ fn stored_record(canon: &Path) -> Result<Option<AllowRecord>, String> {
 }
 
 /// Returns `None` when `manifest` is allowed for `scope`, else a human-readable reason
-/// naming the files that changed since the last `den allow`. Never clones env hubs.
+/// naming the files that changed since the last `den trust allow`. Never clones env hubs.
 pub fn trust_problem(manifest: &Path, scope: TrustScope) -> Result<Option<String>, String> {
     let canon = canonical(manifest);
     let Some(stored) = stored_record(&canon)? else {
@@ -722,14 +722,14 @@ pub fn trust_problem(manifest: &Path, scope: TrustScope) -> Result<Option<String
         details.push(format!("removed: {}", removed.join(", ")));
     }
     let detail = if details.is_empty() { String::new() } else { format!(" ({})", details.join("; ")) };
-    Ok(Some(format!("{} changed since last 'den allow'{detail}", manifest.display())))
+    Ok(Some(format!("{} changed since last 'den trust allow'{detail}", manifest.display())))
 }
 
 pub fn is_manifest_allowed(manifest: &Path, scope: TrustScope) -> Result<bool, String> {
     Ok(trust_problem(manifest, scope)?.is_none())
 }
 
-/// Re-records trust after a CLI mutation of `manifest` (`den add`, `den remove`, `den input add/remove`).
+/// Re-records trust after a CLI mutation of `manifest` (`den pkg add`, `den pkg remove`, `den input add/remove`).
 pub fn refresh_allow_after_cli_edit(manifest: &Path, was_allowed: bool) -> Result<(), String> {
     refresh_allow_after_write(manifest, was_allowed, &[manifest.to_path_buf()])
 }
@@ -822,9 +822,9 @@ pub fn ensure_repo_allowed(root: Option<&Path>, scope: TrustScope, may_prompt: b
             record_allow(&manifest)?;
             return Ok(());
         }
-        return Err(format!("{} is not allowed; run 'den allow' to trust", manifest.display()));
+        return Err(format!("{} is not allowed; run 'den trust allow' to trust", manifest.display()));
     }
-    Err(format!("{problem}; run 'den allow' to trust"))
+    Err(format!("{problem}; run 'den trust allow' to trust"))
 }
 
 /// Record the current digest of `manifest` as trusted, replacing any previous entry.

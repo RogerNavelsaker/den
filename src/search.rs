@@ -1,4 +1,4 @@
-//! Parsing and rendering for `den search`. Every hit is a copy-pasteable `<alias>.<pkg>` ref.
+//! Parsing and rendering for `den pkg search`. Every hit is a copy-pasteable `<alias>.<pkg>` ref.
 
 use std::collections::BTreeMap;
 
@@ -129,7 +129,7 @@ pub fn render_json(hits: &[Hit]) -> String {
     json!({ "schema_version": 1, "matches": matches }).to_string()
 }
 
-/// Piped stdout: one `<alias>.<pkg>` per line, so `den search rg | head -1 | xargs den add` works.
+/// Piped stdout: one `<alias>.<pkg>` per line, so `den pkg search rg | head -1 | xargs den pkg add` works.
 pub fn render_plain(hits: &[Hit]) -> String {
     hits.iter().map(|h| format!("{}\n", h.reference())).collect()
 }
