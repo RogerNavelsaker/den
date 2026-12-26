@@ -419,7 +419,7 @@ fn hub_head(hub_dir: &Path) -> Result<String, String> {
 pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Result<Vec<String>, String> {
     let lock_path = den_dir(root).join("den.lock");
     if !lock_path.exists() {
-        return Err(format!("{} not found; run 'den lock'", lock_path.display()));
+        return Err(format!("{} not found; run 'den input lock'", lock_path.display()));
     }
     let raw = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let locked: BTreeMap<String, String> =
