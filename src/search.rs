@@ -74,8 +74,8 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
     };
     let url = &inputs[&alias];
     if !is_multiverse_input(&alias, url) {
-        let out = output.map(|o| format!("^{o}")).unwrap_or_default();
-        return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Installable(format!("{url}#{name}{out}")) });
+        let expr = crate::nix::non_multiverse_pkg_expr(&crate::nix::nix_str_escape(url), name, output);
+        return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Expr(expr) });
     }
     let is_days = rev.is_some_and(|r| r.starts_with("daysBehind:"));
     let mvs_spec = (output.is_none() && !is_days).then(|| match rev {
@@ -195,12 +195,28 @@ fn nix_attr(key: &str) -> String {
     let path = key.rsplit_once('#').map_or(key, |(_, p)| p);
     let mut parts = path.split('.');
     match parts.next() {
-        Some("legacyPackages" | "packages") => {
+        Some("legacyPackages" | "packages" | "nixpkgs") => {
             parts.next();
             parts.collect::<Vec<_>>().join(".")
         }
         _ => path.to_string(),
     }
+}
+
+/// Evaluates `builtins.attrNames (f.nixpkgs.${s} or {})`-style JSON output into hits matching `q`.
+pub fn parse_attr_names_hits(raw: &str, alias: &str, q: &str) -> Result<Vec<Hit>, String> {
+    let names: Vec<String> = serde_json::from_str(raw).map_err(|e| format!("unparseable attr names: {e}"))?;
+    let q = q.to_lowercase();
+    Ok(names
+        .into_iter()
+        .filter(|n| n.to_lowercase().contains(&q))
+        .map(|attr| Hit { alias: alias.to_string(), attr, version: String::new(), extra_key: "description", extra: String::new() })
+        .collect())
+}
+
+/// Nix expression listing package names under `f.nixpkgs.${s}`.
+pub fn nixpkgs_attr_names_expr(escaped_url: &str) -> String {
+    format!("let f = builtins.getFlake {escaped_url}; s = builtins.currentSystem; in builtins.attrNames (f.nixpkgs.${{s}} or {{}})")
 }
 
 fn str_field(v: &Value, key: &str) -> String {
@@ -402,8 +418,20 @@ mod tests {
         let inputs = BTreeMap::from([("nixpkgs".to_string(), "github:NixOS/nixpkgs".to_string())]);
         let p = plan_run("nixpkgs.hello", &inputs).unwrap();
         assert_eq!(p.mvs_spec, None);
-        assert_eq!(p.nix, NixTarget::Installable("github:NixOS/nixpkgs#hello".into()));
+        let NixTarget::Expr(e) = p.nix else { panic!("expected Expr") };
+        assert!(e.contains("builtins.getFlake \"github:NixOS/nixpkgs\""));
+        assert!(e.contains("or (f.nixpkgs.${s}.hello.original or f.nixpkgs.${s}.hello)"));
+        let NixTarget::Expr(e) = plan_run("nixpkgs.hello^dev", &inputs).unwrap().nix else { panic!() };
+        assert!(e.ends_with("f.nixpkgs.${s}.hello).dev"));
         assert_eq!(plan_run("hello", &BTreeMap::new()).unwrap().nix, NixTarget::Installable("nixpkgs#hello".into()));
         assert!(plan_run("zz.hello", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn nixpkgs_attr_fallback_filters_names() {
+        assert!(nixpkgs_attr_names_expr("\"u\"").contains("builtins.attrNames (f.nixpkgs.${s} or {})"));
+        let hits = parse_attr_names_hits(r#"["gh-ops","ripgrep","GH-x"]"#, "rn", "gh").unwrap();
+        assert_eq!(hits.iter().map(Hit::reference).collect::<Vec<_>>(), ["rn.gh-ops", "rn.GH-x"]);
+        assert_eq!(nix_attr("x#nixpkgs.x86_64-linux.gh-ops"), "gh-ops");
     }
 }
