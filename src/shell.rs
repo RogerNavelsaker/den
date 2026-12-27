@@ -173,6 +173,53 @@ pub fn push_native(out: &mut String, code: Option<&str>) {
     }
 }
 
+/// rc script body: source `orig_rc` if it exists, run `on_enter` through `sh`, then native profile snippets.
+fn rc_script(orig_rc: &str, on_enter: Option<&str>, natives: &[Option<&str>]) -> String {
+    let mut out = format!("[ -f {q} ] && . {q}\n", q = shell_quote(orig_rc));
+    if let Some(h) = on_enter.filter(|h| !h.is_empty()) {
+        out.push_str(&format!("sh -c {}\n", shell_quote(h)));
+    }
+    for n in natives {
+        push_native(&mut out, *n);
+    }
+    out
+}
+
+/// `--rcfile` body for an interactive bash spawned by `den env shell`.
+pub fn bash_rcfile(home: &str, on_enter: Option<&str>, common: Option<&str>, bash: Option<&str>) -> String {
+    rc_script(&format!("{home}/.bashrc"), on_enter, &[common, bash])
+}
+
+/// `.zshrc` body under a temporary `ZDOTDIR`; `orig_zdotdir` falls back to `home`.
+pub fn zsh_rcfile(orig_zdotdir: Option<&str>, home: &str, on_enter: Option<&str>, common: Option<&str>, zsh: Option<&str>) -> String {
+    let dir = orig_zdotdir.filter(|d| !d.is_empty()).unwrap_or(home);
+    rc_script(&format!("{dir}/.zshrc"), on_enter, &[common, zsh])
+}
+
+/// fish `-C` init command: `on_enter` through `sh`, then native fish code.
+pub fn fish_init(on_enter: Option<&str>, fish: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(h) = on_enter.filter(|h| !h.is_empty()) {
+        parts.push(format!("sh -c {}", shell_quote(h)));
+    }
+    if let Some(f) = fish.filter(|f| !f.is_empty()) {
+        parts.push(f.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// nu `-e` init command: `on_enter` through `^sh`, then native nu code.
+pub fn nu_init(on_enter: Option<&str>, nu: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(h) = on_enter.filter(|h| !h.is_empty()) {
+        parts.push(format!("^sh -c {}", nu_quote(h)));
+    }
+    if let Some(n) = nu.filter(|n| !n.is_empty()) {
+        parts.push(n.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// `path` with every entry equal to `added` removed; `None` when nothing needs changing.
 pub fn path_without_added(path: Option<&str>, added: Option<&str>) -> Option<String> {
     let (path, added) = (path?, added.filter(|a| !a.is_empty())?);
@@ -305,6 +352,19 @@ mod tests {
         let out = render_deactivate_nu(std::iter::empty(), Some("/usr/bin"), None);
         assert!(out.starts_with("load-env {\"PATH\": (\"/usr/bin\" | split row (char esep))}\n"));
         assert!(out.contains("hide-env -i DEN_PATH_ADDED\n"));
+    }
+
+    #[test]
+    fn rc_and_init_snippets_run_hook_via_sh_then_profile() {
+        let b = bash_rcfile("/h", Some("echo 'x'"), Some("C"), Some("B"));
+        assert_eq!(b, "[ -f '/h/.bashrc' ] && . '/h/.bashrc'\nsh -c 'echo '\\''x'\\'''\nC\nB\n");
+        let z = zsh_rcfile(Some("/z"), "/h", None, None, Some("Z"));
+        assert_eq!(z, "[ -f '/z/.zshrc' ] && . '/z/.zshrc'\nZ\n");
+        assert!(zsh_rcfile(None, "/h", None, None, None).contains("'/h/.zshrc'"));
+        assert_eq!(fish_init(Some("a"), Some("set -x A 1")).as_deref(), Some("sh -c 'a'; set -x A 1"));
+        assert_eq!(nu_init(Some("a"), Some("$env.A = 1")).as_deref(), Some("^sh -c \"a\"; $env.A = 1"));
+        assert_eq!(fish_init(None, Some("")), None);
+        assert_eq!(nu_init(None, None), None);
     }
 
     #[test]

@@ -895,16 +895,56 @@ fn main() -> ExitCode {
             let mut shell_cmd = Command::new(&shell);
             shell_cmd.envs(&env_map);
             let shell_name = Path::new(&shell).file_name().and_then(|n| n.to_str()).unwrap_or("");
-            match shell_name {
-                "fish" => if let Some(code) = merged.profile.fish.as_deref().filter(|c| !c.is_empty()) {
-                    shell_cmd.arg("-C").arg(code);
-                },
-                "nu" => if let Some(code) = merged.profile.nu.as_deref().filter(|c| !c.is_empty()) {
-                    shell_cmd.arg("-e").arg(code);
-                },
-                _ => {}
+            let hook = merged.hooks.on_enter.as_deref();
+            let prof = &merged.profile;
+            let home = env::var("HOME").unwrap_or_default();
+            let mut tmp_dir: Option<PathBuf> = None;
+            let mk_tmp = || -> Result<PathBuf, String> {
+                use std::os::unix::fs::DirBuilderExt;
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let dir = env::temp_dir().join(format!("den-shell-{}-{nanos}", std::process::id()));
+                std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("tmp dir {}: {e}", dir.display()))?;
+                Ok(dir)
+            };
+            let has = |o: &Option<String>| o.as_deref().is_some_and(|c| !c.is_empty());
+            let has_hook = hook.is_some_and(|h| !h.is_empty());
+            let setup: Result<(), String> = match shell_name {
+                "bash" if has_hook || has(&prof.common) || has(&prof.bash) => mk_tmp().and_then(|dir| {
+                    let rc = dir.join("bashrc");
+                    tmp_dir = Some(dir);
+                    std::fs::write(&rc, shell::bash_rcfile(&home, hook, prof.common.as_deref(), prof.bash.as_deref())).map_err(|e| e.to_string())?;
+                    shell_cmd.arg("--rcfile").arg(rc);
+                    Ok(())
+                }),
+                "zsh" if has_hook || has(&prof.common) || has(&prof.zsh) => mk_tmp().and_then(|dir| {
+                    let rc = dir.join(".zshrc");
+                    tmp_dir = Some(dir.clone());
+                    let orig = env::var("ZDOTDIR").ok();
+                    std::fs::write(&rc, shell::zsh_rcfile(orig.as_deref(), &home, hook, prof.common.as_deref(), prof.zsh.as_deref())).map_err(|e| e.to_string())?;
+                    shell_cmd.env("ZDOTDIR", dir);
+                    Ok(())
+                }),
+                "fish" => {
+                    if let Some(code) = shell::fish_init(hook, prof.fish.as_deref()) {
+                        shell_cmd.arg("-C").arg(code);
+                    }
+                    Ok(())
+                }
+                "nu" => {
+                    if let Some(code) = shell::nu_init(hook, prof.nu.as_deref()) {
+                        shell_cmd.arg("-e").arg(code);
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = setup {
+                if let Some(d) = &tmp_dir { let _ = std::fs::remove_dir_all(d); }
+                return emit_err(json, &e, 1);
             }
-            match shell_cmd.status() {
+            let status = shell_cmd.status();
+            if let Some(d) = &tmp_dir { let _ = std::fs::remove_dir_all(d); }
+            match status {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
                     emit_err(json, &e.to_string(), 1)
@@ -1043,6 +1083,7 @@ fn main() -> ExitCode {
                         "cached_profile": cached,
                         "provenance": prov.sources,
                         "overrides": prov.overrides,
+                        "profile_layers": prov.profile,
                     })
                 );
             } else if !cli.quiet {
@@ -1060,6 +1101,12 @@ fn main() -> ExitCode {
                     println!("  Env ({}):", merged.env.len());
                     for (k, v) in &merged.env {
                         println!("    • {k}={v}  [{}]", provenance_origin(&prov, "env", k));
+                    }
+                }
+                if !prov.profile.is_empty() {
+                    println!("  Profile:");
+                    for (field, layers) in &prov.profile {
+                        println!("    • {field}  [{}]", layers.join(" + "));
                     }
                 }
                 if !prov.overrides.is_empty() {
@@ -1159,6 +1206,9 @@ fn main() -> ExitCode {
                 if !merged.profile.is_empty() {
                     payload["profile"] = json!(merged.profile);
                 }
+                if merged.hooks.on_enter.is_some() || merged.hooks.on_leave.is_some() {
+                    payload["hooks"] = json!(merged.hooks);
+                }
                 println!("{payload}");
             } else if matches!(shell, ShellKind::Nu) {
                 print!("{}", shell::render_activate_nu(&env_map, merged.hooks.on_enter.as_deref(), merged.profile.nu.as_deref()));
@@ -1178,7 +1228,7 @@ fn main() -> ExitCode {
                     println!("export {k}={}", shell_quote(v));
                 }
                 if let Some(ref hook) = merged.hooks.on_enter {
-                    println!("{hook}");
+                    println!("sh -c {}", shell_quote(hook));
                 }
                 let mut native = String::new();
                 shell::push_native(&mut native, merged.profile.common.as_deref());
@@ -1506,7 +1556,7 @@ fn main() -> ExitCode {
                         println!("unset {k}");
                     }
                     if let Some(hook) = on_leave {
-                        println!("{hook}");
+                        println!("sh -c {}", shell_quote(hook));
                     }
                 }
             }
