@@ -365,7 +365,7 @@ fn env_init_allows_files_it_created_and_writes_gitignore() {
     let out = den_in(&sb, &dir, &["env", "init"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let gi = fs::read_to_string(dir.join(".den/.gitignore")).unwrap();
-    for entry in [".cache", ".gc-root", "build.log", "build.lock"] {
+    for entry in [".cache", ".gc-root", "build.log", "build.lock", "env"] {
         assert!(gi.lines().any(|l| l == entry), "{gi}");
     }
     let allowed = fs::read_to_string(sb.home().join(".config/den/allowed")).unwrap();
