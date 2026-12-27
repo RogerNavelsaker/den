@@ -892,7 +892,19 @@ fn main() -> ExitCode {
                 Err(e) => return emit_err(json, &e.0, e.1),
             };
             let shell = env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
-            match Command::new(&shell).envs(&env_map).status() {
+            let mut shell_cmd = Command::new(&shell);
+            shell_cmd.envs(&env_map);
+            let shell_name = Path::new(&shell).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            match shell_name {
+                "fish" => if let Some(code) = merged.profile.fish.as_deref().filter(|c| !c.is_empty()) {
+                    shell_cmd.arg("-C").arg(code);
+                },
+                "nu" => if let Some(code) = merged.profile.nu.as_deref().filter(|c| !c.is_empty()) {
+                    shell_cmd.arg("-e").arg(code);
+                },
+                _ => {}
+            }
+            match shell_cmd.status() {
                 Ok(s) => exit_code_from_status(s),
                 Err(e) => {
                     emit_err(json, &e.to_string(), 1)
@@ -1143,9 +1155,13 @@ fn main() -> ExitCode {
             let mut env_map = build_env(&merged, &host, store_path.as_deref());
             env_map.insert("DEN_KEYS".into(), merged.env.keys().filter(|k| k.as_str() != "PATH").cloned().collect::<Vec<_>>().join(":"));
             if json {
-                println!("{}", json!({ "schema_version": 1, "env": env_map }));
+                let mut payload = json!({ "schema_version": 1, "env": env_map });
+                if !merged.profile.is_empty() {
+                    payload["profile"] = json!(merged.profile);
+                }
+                println!("{payload}");
             } else if matches!(shell, ShellKind::Nu) {
-                print!("{}", shell::render_activate_nu(&env_map, merged.hooks.on_enter.as_deref()));
+                print!("{}", shell::render_activate_nu(&env_map, merged.hooks.on_enter.as_deref(), merged.profile.nu.as_deref()));
             } else if matches!(shell, ShellKind::Fish) {
                 for (k, v) in &env_map {
                     let value = if k == "PATH" { v.split(':').map(shell_quote).collect::<Vec<_>>().join(" ") } else { shell_quote(v) };
@@ -1154,6 +1170,9 @@ fn main() -> ExitCode {
                 if let Some(ref hook) = merged.hooks.on_enter {
                     println!("sh -c {};", shell_quote(hook));
                 }
+                let mut native = String::new();
+                shell::push_native(&mut native, merged.profile.fish.as_deref());
+                print!("{native}");
             } else {
                 for (k, v) in &env_map {
                     println!("export {k}={}", shell_quote(v));
@@ -1161,6 +1180,11 @@ fn main() -> ExitCode {
                 if let Some(ref hook) = merged.hooks.on_enter {
                     println!("{hook}");
                 }
+                let mut native = String::new();
+                shell::push_native(&mut native, merged.profile.common.as_deref());
+                let own = if matches!(shell, ShellKind::Zsh) { merged.profile.zsh.as_deref() } else { merged.profile.bash.as_deref() };
+                shell::push_native(&mut native, own);
+                print!("{native}");
             }
             ExitCode::SUCCESS
         }
