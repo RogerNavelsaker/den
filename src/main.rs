@@ -474,7 +474,7 @@ fn gated_merged(use_default: bool, no_default: bool, repo: Option<&Path>, trust_
 fn env_for(merged: &DenManifest, root: Option<&Path>) -> Result<BTreeMap<String, String>, (String, u8)> {
     let host = worktree_den_host(root);
     let store_path = build_profile(merged, root).map_err(|e| (e, 2))?;
-    Ok(build_env(merged, &host, store_path.as_deref()))
+    Ok(build_env(merged, &host, store_path.as_deref(), Some(&abs_den_dir(root))))
 }
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
@@ -651,7 +651,7 @@ fn main() -> ExitCode {
             }
             let gitignore = base_dir.join(".gitignore");
             if !gitignore.exists() {
-                if let Err(e) = fs::write(&gitignore, ".cache\n.gc-root\nbuild.log\nbuild.lock\n") {
+                if let Err(e) = fs::write(&gitignore, ".cache\n.gc-root\nbuild.log\nbuild.lock\nenv\n") {
                     eprintln!("den: warning: {}: {e}", gitignore.display());
                 }
             }
@@ -774,16 +774,19 @@ fn main() -> ExitCode {
         }
         Domain::Env { cmd: EnvCmd::Gc { store } } => {
             let base_dir = den_dir(root.as_deref());
-            for rel in [".gc-root", ".cache"] {
+            for rel in [".gc-root", ".cache", "env"] {
                 let p = base_dir.join(rel);
-                if p.symlink_metadata().is_ok() {
+                if let Ok(md) = p.symlink_metadata() {
+                    if rel == "env" && md.is_dir() {
+                        continue; // user directory, not our symlink
+                    }
                     if let Err(e) = fs::remove_file(&p) {
                         return emit_err(json, &format!("removing {}: {e}", p.display()), 1);
                     }
                 }
             }
             if !cli.quiet {
-                println!("{} {} gc-root and cache", green("removed"), base_dir.display());
+                println!("{} {} gc-root, cache and env link", green("removed"), base_dir.display());
             }
             if store {
                 match Command::new("nix").args(["store", "gc"]).status() {
@@ -1199,7 +1202,7 @@ fn main() -> ExitCode {
                     eprintln!("✓ den: activated [{}] in {dur}", layer_names.join(" → "));
                 }
             }
-            let mut env_map = build_env(&merged, &host, store_path.as_deref());
+            let mut env_map = build_env(&merged, &host, store_path.as_deref(), Some(&abs_den_dir(root.as_deref())));
             env_map.insert("DEN_KEYS".into(), merged.env.keys().filter(|k| k.as_str() != "PATH").cloned().collect::<Vec<_>>().join(":"));
             if json {
                 let mut payload = json!({ "schema_version": 1, "env": env_map });
@@ -2363,7 +2366,7 @@ mod tests {
         src.env.insert("FOO".into(), "bar".into());
         merge_layer(&mut dst, src, "default", &mut Provenance::default());
         assert_eq!(dst.services.get("web").map(String::as_str), Some("echo hi"));
-        let env_map = build_env(&dst, "127.0.1.2", Some("/nix/store/xyz"));
+        let env_map = build_env(&dst, "127.0.1.2", Some("/nix/store/xyz"), None);
         assert_eq!(env_map.get("DEN_HOST").map(String::as_str), Some("127.0.1.2"));
         assert_eq!(env_map.get("FOO").map(String::as_str), Some("bar"));
         assert!(env_map.get("PATH").unwrap().starts_with("/nix/store/xyz/bin"));
