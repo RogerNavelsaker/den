@@ -265,6 +265,8 @@ pub struct Provenance {
     /// section -> key -> origin of the winning value. Sections: packages, env, scripts, services, inputs, envs, hooks.
     pub sources: BTreeMap<String, BTreeMap<String, String>>,
     pub overrides: Vec<Override>,
+    /// `[profile]` field -> layers that contributed a snippet, in stacking order. Snippets concatenate, so these are never overrides.
+    pub profile: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -289,6 +291,12 @@ impl Provenance {
                 from,
                 to: origin.to_string(),
             });
+        }
+    }
+
+    fn record_profile(&mut self, field: &str, origin: &str, code: &Option<String>) {
+        if code.as_deref().is_some_and(|c| !c.is_empty()) {
+            self.profile.entry(field.to_string()).or_default().push(origin.to_string());
         }
     }
 }
@@ -335,6 +343,11 @@ pub fn merge_layer(dst: &mut DenManifest, src: DenManifest, origin: &str, prov: 
         prov.record("hooks", "on_enter", origin, changed);
         dst.hooks.on_enter = Some(v);
     }
+    prov.record_profile("common", origin, &src.profile.common);
+    prov.record_profile("bash", origin, &src.profile.bash);
+    prov.record_profile("zsh", origin, &src.profile.zsh);
+    prov.record_profile("fish", origin, &src.profile.fish);
+    prov.record_profile("nu", origin, &src.profile.nu);
     stack_snippet(&mut dst.profile.common, src.profile.common);
     stack_snippet(&mut dst.profile.bash, src.profile.bash);
     stack_snippet(&mut dst.profile.zsh, src.profile.zsh);
@@ -1466,6 +1479,20 @@ mod provenance_tests {
                 ("hooks", "on_enter", "default", "repo"),
             ]
         );
+    }
+
+    #[test]
+    fn profile_layers_are_tracked_without_overrides() {
+        let mut dst = DenManifest::default();
+        let mut prov = Provenance::default();
+        let a: DenManifest = toml::from_str("[profile]\nbash = \"a\"\ncommon = \"c\"\n").unwrap();
+        let b: DenManifest = toml::from_str("[profile]\nbash = \"b\"\nnu = \"\"\n").unwrap();
+        merge_layer(&mut dst, a, "default", &mut prov);
+        merge_layer(&mut dst, b, "repo", &mut prov);
+        assert_eq!(prov.profile["bash"], vec!["default", "repo"]);
+        assert_eq!(prov.profile["common"], vec!["default"]);
+        assert!(!prov.profile.contains_key("nu"));
+        assert!(prov.overrides.is_empty());
     }
 
     #[test]
