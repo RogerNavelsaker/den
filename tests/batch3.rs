@@ -481,3 +481,43 @@ fn env_shell_applies_hook_and_profile_per_shell() {
     let nu = run_as("nu");
     assert!(nu.contains("ARGS:-e ^sh -c \"echo HOOK\"; NU"), "{nu}");
 }
+
+#[test]
+fn gc_removes_env_symlink_even_when_dangling_but_keeps_real_dir() {
+    let sb = Sandbox::new("gc-env", "packages = []\n");
+    sb.allow("work/repo");
+    let repo = sb.path("work/repo");
+    let link = repo.join(".den/env");
+    std::os::unix::fs::symlink("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone", &link).unwrap();
+    assert!(!link.exists() && link.symlink_metadata().is_ok());
+    let out = sb.run_in(&repo, &["env", "gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(link.symlink_metadata().is_err(), "env symlink survived gc");
+
+    fs::create_dir_all(link.join("bin")).unwrap();
+    let out = sb.run_in(&repo, &["env", "gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(link.join("bin").is_dir(), "gc removed a user directory");
+}
+
+#[test]
+fn deactivate_strips_den_dir_env_bin_in_all_shells() {
+    let sb = Sandbox::new("deact-env-link", "packages = []\n");
+    sb.allow("work/repo");
+    let added = format!("{}/work/repo/.den/env/bin", sb.base.display());
+    for shell in ["bash", "zsh", "fish", "nu"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_den"))
+            .args(["env", "deactivate", "--shell", shell])
+            .current_dir(sb.path("work/repo"))
+            .env("HOME", sb.path("home"))
+            .env("PATH", format!("{added}:/usr/bin"))
+            .env("DEN_PATH_ADDED", &added)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{shell}: {}", stderr(&out));
+        let o = stdout(&out);
+        assert!(!o.contains(&added), "{shell}: {o}");
+        assert!(o.contains("/usr/bin"), "{shell}: {o}");
+        assert!(o.contains("DEN_PATH_ADDED"), "{shell}: {o}");
+    }
+}

@@ -283,6 +283,25 @@ fn pkg_expr_mode(
     })
 }
 
+/// Atomically points `<base_dir>/env` at `store_path`. Refuses to replace a real directory.
+pub fn link_env_shortcut(base_dir: &Path, store_path: &str) -> Result<std::path::PathBuf, String> {
+    let link = base_dir.join("env");
+    if let Ok(md) = link.symlink_metadata() {
+        if !md.file_type().is_symlink() && md.is_dir() {
+            return Err(format!("{} is a directory; refusing to replace it with the env symlink", link.display()));
+        }
+    }
+    fs::create_dir_all(base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
+    let tmp = base_dir.join(format!(".env.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(store_path, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, &link) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", link.display()));
+    }
+    Ok(link)
+}
+
 pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option<String>, String> {
     let base_dir = den_dir(root);
     let den_nix_path = base_dir.join("den.nix");
@@ -291,6 +310,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         return Ok(None);
     }
     if let Some(cpath) = read_cached_profile(merged, root) {
+        link_env_shortcut(&base_dir, &cpath)?;
         return Ok(Some(cpath));
     }
 
@@ -400,6 +420,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         fs::write(&cache_file, format!("{key}\t{store_path}\n"))
             .map_err(|e| format!("{}: {e}", cache_file.display()))?;
         let _ = fs::remove_file(base_dir.join("build.log"));
+        link_env_shortcut(&base_dir, &store_path)?;
         Ok(Some(store_path))
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1203,6 +1224,25 @@ mod pin_tests {
         fs::write(&lock, "0").unwrap();
         release_build_lock(Some(&dir));
         assert!(lock.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_env_shortcut_creates_updates_and_refuses_dir() {
+        let dir = std::env::temp_dir().join(format!("den-link-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let link = link_env_shortcut(&dir, "/nix/store/aaa-den-env").unwrap();
+        assert_eq!(link, dir.join("env"));
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("/nix/store/aaa-den-env"));
+        link_env_shortcut(&dir, "/nix/store/bbb-den-env").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("/nix/store/bbb-den-env"));
+        assert!(!dir.join(format!(".env.tmp.{}", std::process::id())).exists());
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        let err = link_env_shortcut(&dir, "/nix/store/ccc-den-env").unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+        assert!(link.is_dir() && !link.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
 }
