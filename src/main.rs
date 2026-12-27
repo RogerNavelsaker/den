@@ -409,17 +409,20 @@ fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit
                 return parse_mvs_search(&raw, alias);
             }
         }
-        let searched = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, q]))
+        let mut hits = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, q]))
             .and_then(|raw| parse_nix_search(&raw, alias).ok())
-            .filter(|h| !h.is_empty());
-        if let Some(hits) = searched {
-            return Ok(hits);
-        }
+            .unwrap_or_default();
         let expr = search::nixpkgs_attr_names_expr(&nix::nix_str_escape(url));
-        let fallback = capture_stdout(Command::new("nix").args(["eval", "--json", "--impure", "--expr", &expr]))
+        let extra = capture_stdout(Command::new("nix").args(["eval", "--json", "--impure", "--expr", &expr]))
             .and_then(|raw| search::parse_attr_names_hits(&raw, alias, q).ok())
-            .filter(|h| !h.is_empty());
-        return fallback.ok_or_else(|| format!("nix search {url} failed or found nothing"));
+            .unwrap_or_default();
+        hits.extend(extra);
+        let mut seen = std::collections::BTreeSet::new();
+        hits.retain(|h| seen.insert(h.reference()));
+        if hits.is_empty() {
+            return Err(format!("nix search {url} failed or found nothing"));
+        }
+        return Ok(hits);
     }
     if inputs.iter().any(|(a, u)| nix::is_multiverse_input(a, u)) {
         let alias = multiverse_alias(inputs);
