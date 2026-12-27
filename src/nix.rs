@@ -310,7 +310,8 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
             ));
         } else {
             input_lets.push(format!(
-                "  {alias} = (let f = builtins.getFlake {escaped_url}; in f.legacyPackages.${{builtins.currentSystem}} or f.packages.${{builtins.currentSystem}});"
+                "  {alias} = {};",
+                non_multiverse_binding(&escaped_url)
             ));
         }
     }
@@ -666,6 +667,21 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
         }
     }
     Ok(issues)
+}
+
+/// Attrset of packages for a non-multiverse flake: `legacyPackages`, `packages`, then `nixpkgs` (mkFake) outputs.
+pub fn non_multiverse_binding(escaped_url: &str) -> String {
+    format!(
+        "(let f = builtins.getFlake {escaped_url}; in f.legacyPackages.${{builtins.currentSystem}} or f.packages.${{builtins.currentSystem}} or f.nixpkgs.${{builtins.currentSystem}})"
+    )
+}
+
+/// Single package from a non-multiverse flake, with `.original` preferred for `nixpkgs.<system>` mkFake entries.
+pub fn non_multiverse_pkg_expr(escaped_url: &str, name: &str, output: Option<&str>) -> String {
+    let out = output.map(|o| format!(".{o}")).unwrap_or_default();
+    format!(
+        "let f = builtins.getFlake {escaped_url}; s = builtins.currentSystem; in f.legacyPackages.${{s}}.{name}{out} or f.packages.${{s}}.{name}{out} or (f.nixpkgs.${{s}}.{name}.original or f.nixpkgs.${{s}}.{name}){out}"
+    )
 }
 
 /// `let pkgs = ...; in ` prelude: the locked nixpkgs when pinned in den.lock, else `<nixpkgs>`.
@@ -1148,6 +1164,19 @@ mod pin_tests {
     #[test]
     fn non_multiverse_applies_output() {
         assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), false).unwrap(), "nx.hello.dev");
+    }
+
+    #[test]
+    fn non_multiverse_binding_falls_back_to_nixpkgs_attr() {
+        let b = non_multiverse_binding("\"github:x/y\"");
+        assert!(b.contains("f.legacyPackages.${builtins.currentSystem} or f.packages.${builtins.currentSystem} or f.nixpkgs.${builtins.currentSystem}"));
+    }
+
+    #[test]
+    fn non_multiverse_pkg_expr_prefers_original() {
+        let e = non_multiverse_pkg_expr("\"u\"", "gh-ops", Some("dev"));
+        assert!(e.contains("f.nixpkgs.${s}.gh-ops.original or f.nixpkgs.${s}.gh-ops).dev"));
+        assert!(e.contains("f.legacyPackages.${s}.gh-ops.dev or f.packages.${s}.gh-ops.dev or"));
     }
 
     #[test]
