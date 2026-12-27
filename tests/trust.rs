@@ -475,3 +475,19 @@ fn alternate_service_and_justfile_names_invalidate_exec_only() {
         assert!(gated(&out), "{path}: {}", stderr(&out));
     }
 }
+
+#[test]
+fn locked_hub_pull_allow_with_bad_lock_does_not_record_trust() {
+    let sb = Sandbox::new("locked-pull");
+    let hub = sb.base.join("hub");
+    fs::create_dir_all(hub.join("e")).unwrap();
+    fs::write(hub.join("e/den.toml"), "packages = [\"nx.hello\"]\n[inputs]\nnx = \"github:o/multiverse\"\n").unwrap();
+    let dir = sb.base.join("work/pulled");
+    fs::create_dir_all(&dir).unwrap();
+    let target = format!("{}:e", hub.display());
+    let out = den_in(&sb, &dir, &["--locked", "hub", "pull", &target, "--allow"]);
+    assert!(!out.status.success(), "expected --locked failure: {}", stderr(&out));
+    assert!(stderr(&out).contains("--locked failed"), "{}", stderr(&out));
+    let allowed = fs::read_to_string(sb.home().join(".config/den/allowed")).unwrap_or_default();
+    assert!(!allowed.contains("pulled"), "trust recorded despite --locked failure: {allowed}");
+}

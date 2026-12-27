@@ -653,9 +653,6 @@ fn read_part(path: &Path, scope: TrustScope, parts: &mut Vec<AllowPart>) -> Resu
     Ok(())
 }
 
-/// `is_primary` is true for the manifest being gated (and the global default). Tool files
-/// (`justfile`, `process-compose.yaml`, `secretspec.toml`) and repo-root siblings are hashed only for
-/// primary manifests; included manifests contribute their TOML, nested includes, and sibling `den.nix`.
 /// Sibling files of `den.toml` (and repo-root equivalents) that execute code; trust scope `Exec`.
 pub const EXEC_SIBLINGS: [&str; 5] = ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"];
 

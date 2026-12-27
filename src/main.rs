@@ -2072,9 +2072,6 @@ fn main() -> ExitCode {
                     eprintln!("  {f}  {} bytes  {}", bytes.len(), shell::stable_hash_hex(&bytes));
                 }
             }
-            if let Err(e) = allow_current_dir(cli.base, cli.repo.as_deref()) {
-                return emit_err(json, &e, 3);
-            }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
@@ -2085,6 +2082,9 @@ fn main() -> ExitCode {
                     Ok(issues) => return emit_err(json, &format!("--locked failed: {}", issues.join(", ")), 1),
                     Err(e) => return emit_err(json, &format!("--locked failed: {e}"), 1),
                 }
+            }
+            if let Err(e) = allow_current_dir(cli.base, cli.repo.as_deref()) {
+                return emit_err(json, &e, 3);
             }
             match build_and_link(&merged, Some(&dest_root), &dest_root.join("result")) {
                 Ok(sp) => {
