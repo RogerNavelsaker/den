@@ -365,3 +365,40 @@ fn lock_rejects_failed_and_unpinned_nix_metadata() {
         assert!(!sb.path("work/repo/.den/den.lock").exists());
     }
 }
+
+#[test]
+fn profile_is_emitted_natively_per_shell_and_in_json() {
+    let dir = std::env::temp_dir().join(format!("den-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("repo/.den")).unwrap();
+    std::fs::write(
+        dir.join("repo/.den/den.toml"),
+        "packages = []\n[profile]\ncommon = \"alias c=1\"\nbash = \"alias b=1\"\nzsh = \"alias z=1\"\nfish = \"alias f 1\"\nnu = \"alias n = 1\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_den"))
+            .args(args)
+            .current_dir(dir.join("repo"))
+            .env("HOME", dir.join("home"))
+            .env_remove("DEN_DEFAULT_MANIFEST")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    run(&["trust", "allow", "-q"]);
+    let bash = run(&["env", "activate", "--shell", "bash", "-q"]);
+    assert!(bash.ends_with("alias c=1\nalias b=1\n") && !bash.contains("sh -c") && !bash.contains("alias z"), "{bash}");
+    let zsh = run(&["env", "activate", "--shell", "zsh", "-q"]);
+    assert!(zsh.ends_with("alias c=1\nalias z=1\n"), "{zsh}");
+    let fish = run(&["env", "activate", "--shell", "fish", "-q"]);
+    assert!(fish.ends_with("alias f 1\n") && !fish.contains("sh -c"), "{fish}");
+    let nu = run(&["env", "activate", "--shell", "nu", "-q"]);
+    assert!(nu.ends_with("alias n = 1\n"), "{nu}");
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json", "env", "activate", "-q"])).unwrap();
+    assert_eq!(json["profile"]["bash"], "alias b=1");
+    assert_eq!(json["profile"]["nu"], "alias n = 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}

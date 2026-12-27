@@ -142,7 +142,8 @@ pub fn nu_quote(s: &str) -> String {
 }
 
 /// Nushell: set the env record, then run `on_enter` (a POSIX snippet) through `sh`.
-pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_enter: Option<&str>) -> String {
+/// Native `[profile].nu` code is appended verbatim.
+pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_enter: Option<&str>, profile_nu: Option<&str>) -> String {
     // Nushell wants PATH as a list; split the colon-joined value on the platform separator.
     let fields: Vec<String> = env
         .iter()
@@ -158,7 +159,18 @@ pub fn render_activate_nu(env: &std::collections::BTreeMap<String, String>, on_e
     if let Some(hook) = on_enter {
         out.push_str(&format!("^sh -c {}\n", nu_quote(hook)));
     }
+    push_native(&mut out, profile_nu);
     out
+}
+
+/// Append native shell code verbatim, newline-terminated; no-op for `None`/empty.
+pub fn push_native(out: &mut String, code: Option<&str>) {
+    if let Some(code) = code.filter(|c| !c.is_empty()) {
+        out.push_str(code);
+        if !code.ends_with('\n') {
+            out.push('\n');
+        }
+    }
 }
 
 /// `path` with every entry equal to `added` removed; `None` when nothing needs changing.
@@ -259,7 +271,7 @@ mod tests {
     fn nu_output_loads_env_and_runs_hooks() {
         let mut env = BTreeMap::new();
         env.insert("A".to_string(), "x \"y\"\n".to_string());
-        let out = render_activate_nu(&env, Some("echo hi"));
+        let out = render_activate_nu(&env, Some("echo hi"), None);
         assert_eq!(out, "load-env {\"A\": \"x \\\"y\\\"\\n\"}\n^sh -c \"echo hi\"\n");
         let keys = vec!["A".to_string()];
         let out = render_deactivate_nu(keys.iter(), None, Some("echo bye"));
@@ -267,6 +279,18 @@ mod tests {
         assert!(out.contains("hide-env -i \"A\"\n"));
         assert!(out.ends_with("^sh -c \"echo bye\"\n"));
         assert!(!out.contains("unset"));
+    }
+
+    #[test]
+    fn nu_profile_is_emitted_verbatim_after_hook() {
+        let env = BTreeMap::new();
+        let out = render_activate_nu(&env, Some("echo hi"), Some("alias ll = ls -l"));
+        assert!(out.ends_with("^sh -c \"echo hi\"\nalias ll = ls -l\n"), "{out}");
+        let mut s = String::new();
+        push_native(&mut s, Some("a\n"));
+        push_native(&mut s, Some(""));
+        push_native(&mut s, None);
+        assert_eq!(s, "a\n");
     }
 
     #[test]
@@ -287,7 +311,7 @@ mod tests {
     fn nu_path_is_a_list() {
         let mut env = BTreeMap::new();
         env.insert("PATH".to_string(), "/a/bin:/usr/bin".to_string());
-        let out = render_activate_nu(&env, None);
+        let out = render_activate_nu(&env, None, None);
         assert_eq!(out, "load-env {\"PATH\": (\"/a/bin:/usr/bin\" | split row (char esep))}\n");
     }
 

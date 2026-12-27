@@ -40,6 +40,33 @@ pub struct DenHooks {
     pub on_leave: Option<String>,
 }
 
+/// Native per-shell code (aliases, functions, interactive setup), emitted verbatim on activate.
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DenProfile {
+    pub common: Option<String>,
+    pub bash: Option<String>,
+    pub zsh: Option<String>,
+    pub fish: Option<String>,
+    pub nu: Option<String>,
+}
+
+impl DenProfile {
+    pub fn is_empty(&self) -> bool {
+        [&self.common, &self.bash, &self.zsh, &self.fish, &self.nu]
+            .iter()
+            .all(|f| f.as_deref().is_none_or(str::is_empty))
+    }
+}
+
+fn stack_snippet(dst: &mut Option<String>, src: Option<String>) {
+    let Some(v) = src.filter(|v| !v.is_empty()) else { return };
+    *dst = Some(match dst.take().filter(|p| !p.is_empty()) {
+        Some(prev) => format!("{prev}\n{v}"),
+        None => v,
+    });
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DenManifest {
@@ -67,6 +94,8 @@ pub struct DenManifest {
     pub cache: DenCache,
     #[serde(default)]
     pub hooks: DenHooks,
+    #[serde(default)]
+    pub profile: DenProfile,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -306,6 +335,11 @@ pub fn merge_layer(dst: &mut DenManifest, src: DenManifest, origin: &str, prov: 
         prov.record("hooks", "on_enter", origin, changed);
         dst.hooks.on_enter = Some(v);
     }
+    stack_snippet(&mut dst.profile.common, src.profile.common);
+    stack_snippet(&mut dst.profile.bash, src.profile.bash);
+    stack_snippet(&mut dst.profile.zsh, src.profile.zsh);
+    stack_snippet(&mut dst.profile.fish, src.profile.fish);
+    stack_snippet(&mut dst.profile.nu, src.profile.nu);
     if let Some(v) = src.hooks.on_leave {
         let changed = dst.hooks.on_leave.as_ref().is_some_and(|prev| *prev != v);
         prov.record("hooks", "on_leave", origin, changed);
@@ -550,6 +584,20 @@ pub fn build_env(
 #[cfg(test)]
 mod path_added_tests {
     use super::*;
+
+    #[test]
+    fn profile_parses_rejects_unknown_and_stacks() {
+        let p: DenManifest = toml::from_str("[profile]\ncommon = \"a\"\nnu = \"n\"\n").unwrap();
+        assert_eq!(p.profile.common.as_deref(), Some("a"));
+        assert!(toml::from_str::<DenManifest>("[profile]\nxonsh = \"a\"\n").is_err());
+        assert!(DenProfile::default().is_empty());
+        let mut dst: DenManifest = toml::from_str("[profile]\nbash = \"base\"\nfish = \"f\"\n").unwrap();
+        let src: DenManifest = toml::from_str("[profile]\nbash = \"repo\"\nzsh = \"z\"\n").unwrap();
+        merge_layer(&mut dst, src, "repo", &mut Provenance::default());
+        assert_eq!(dst.profile.bash.as_deref(), Some("base\nrepo"));
+        assert_eq!(dst.profile.zsh.as_deref(), Some("z"));
+        assert_eq!(dst.profile.fish.as_deref(), Some("f"));
+    }
 
     #[test]
     fn build_env_records_added_path_entry() {
