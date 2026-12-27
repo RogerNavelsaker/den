@@ -669,10 +669,10 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
     Ok(issues)
 }
 
-/// Attrset of packages for a non-multiverse flake: `legacyPackages`, `packages`, then `nixpkgs` (mkFake) outputs.
+/// Attrset of packages for a non-multiverse flake: `legacyPackages`, `packages`, else `packages` merged with `nixpkgs` (mkFake) outputs.
 pub fn non_multiverse_binding(escaped_url: &str) -> String {
     format!(
-        "(let f = builtins.getFlake {escaped_url}; in f.legacyPackages.${{builtins.currentSystem}} or f.packages.${{builtins.currentSystem}} or f.nixpkgs.${{builtins.currentSystem}})"
+        "(let f = builtins.getFlake {escaped_url}; in if f ? legacyPackages.${{builtins.currentSystem}} then f.legacyPackages.${{builtins.currentSystem}} else (f.packages.${{builtins.currentSystem}} or {{}}) // (f.nixpkgs.${{builtins.currentSystem}} or {{}}))"
     )
 }
 
@@ -1169,7 +1169,7 @@ mod pin_tests {
     #[test]
     fn non_multiverse_binding_falls_back_to_nixpkgs_attr() {
         let b = non_multiverse_binding("\"github:x/y\"");
-        assert!(b.contains("f.legacyPackages.${builtins.currentSystem} or f.packages.${builtins.currentSystem} or f.nixpkgs.${builtins.currentSystem}"));
+        assert!(b.contains("if f ? legacyPackages.${builtins.currentSystem} then f.legacyPackages.${builtins.currentSystem} else (f.packages.${builtins.currentSystem} or {}) // (f.nixpkgs.${builtins.currentSystem} or {})"));
     }
 
     #[test]
