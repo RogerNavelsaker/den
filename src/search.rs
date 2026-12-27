@@ -4,16 +4,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-/// Flake URLs for multiverse inputs carry `multiverse` in their name.
-pub fn is_multiverse_url(url: &str) -> bool {
-    url.contains("multiverse")
-}
+use crate::nix::{is_multiverse_input, valid_pkg_idents, PkgRef};
 
 /// Alias of the first multiverse `[inputs]` entry, defaulting to `nx`.
 pub fn multiverse_alias(inputs: &BTreeMap<String, String>) -> String {
     inputs
         .iter()
-        .find(|(_, url)| is_multiverse_url(url))
+        .find(|(alias, url)| is_multiverse_input(alias, url))
         .map_or("nx", |(alias, _)| alias.as_str())
         .to_string()
 }
@@ -29,18 +26,6 @@ pub fn system_attr() -> String {
     let arch = std::env::consts::ARCH;
     let os = if std::env::consts::OS == "macos" { "darwin" } else { std::env::consts::OS };
     format!("{arch}-{os}")
-}
-
-/// Drops `@rev` / `^output` selectors from a package ref.
-pub fn strip_pkg_selector(p: &str) -> &str {
-    let p = p.split('^').next().unwrap_or(p);
-    p.split('@').next().unwrap_or(p)
-}
-
-/// The `@rev` / `@daysBehind:..` selector of a package ref, if any (without any `^output`).
-pub fn pkg_selector_rev(p: &str) -> Option<&str> {
-    let p = p.split('^').next().unwrap_or(p);
-    p.split_once('@').map(|(_, r)| r).filter(|r| !r.is_empty())
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,16 +45,11 @@ pub struct RunPlan {
 
 /// Plans `den pkg run <[alias.]name[@rev][^output]>`; `inputs` URLs are already lock-resolved.
 pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunPlan, String> {
-    let (base, output) = match package.split_once('^') {
-        Some((b, o)) => (b, Some(o)),
-        None => (package, None),
-    };
-    let (pkg_ref, rev) = match base.split_once('@') {
-        Some((b, r)) => (b, Some(r).filter(|r| !r.is_empty())),
-        None => (base, None),
-    };
-    let qualified = crate::nix::split_pkg_ref(pkg_ref).filter(|(a, _)| inputs.contains_key(*a));
-    let mv_alias = inputs.values().any(|u| is_multiverse_url(u)).then(|| multiverse_alias(inputs));
+    let pkg = PkgRef::parse(package);
+    let PkgRef { base: pkg_ref, rev, output } = pkg;
+    if pkg_ref.starts_with("pkgs.") { return Err("pkgs.* package references are unsupported; use a configured input or an unqualified name".into()); }
+    let qualified = pkg.split_input().filter(|(a, _)| inputs.contains_key(*a));
+    let mv_alias = inputs.iter().any(|(a, u)| is_multiverse_input(a, u)).then(|| multiverse_alias(inputs));
     let (alias, name) = match (qualified, &mv_alias) {
         (Some((a, n)), _) => (Some(a.to_string()), n),
         (None, Some(a)) => (Some(a.clone()), pkg_ref),
@@ -79,6 +59,12 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
             return Err(format!("unknown input '{a}' in '{package}'; see 'den input list'"));
         }
     };
+    if !valid_pkg_idents(alias.as_deref(), name, output) {
+        return Err(format!("invalid package identifier in '{package}'"));
+    }
+    if rev.is_some() && alias.as_ref().is_none_or(|a| !is_multiverse_input(a, &inputs[a])) {
+        return Err(format!("cannot pin revision on non-multiverse package '{package}'"));
+    }
     if name.is_empty() {
         return Err(format!("empty package name in '{package}'"));
     }
@@ -87,7 +73,7 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
         return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Installable(format!("nixpkgs#{name}{out}")) });
     };
     let url = &inputs[&alias];
-    if !is_multiverse_url(url) {
+    if !is_multiverse_input(&alias, url) {
         let out = output.map(|o| format!("^{o}")).unwrap_or_default();
         return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Installable(format!("{url}#{name}{out}")) });
     }
@@ -270,11 +256,11 @@ mod tests {
 
     #[test]
     fn selectors_are_stripped() {
-        assert_eq!(strip_pkg_selector("nx.hello@abc1234"), "nx.hello");
-        assert_eq!(strip_pkg_selector("nx.openssl^dev"), "nx.openssl");
-        assert_eq!(strip_pkg_selector("nx.openssl@abc^dev"), "nx.openssl");
-        assert_eq!(strip_pkg_selector("nx.hello^dev"), "nx.hello");
-        assert_eq!(strip_pkg_selector("hello^dev"), "hello");
+        assert_eq!(PkgRef::parse("nx.hello@abc1234").base, "nx.hello");
+        assert_eq!(PkgRef::parse("nx.openssl^dev").base, "nx.openssl");
+        assert_eq!(PkgRef::parse("nx.openssl@abc^dev").base, "nx.openssl");
+        assert_eq!(PkgRef::parse("nx.hello^dev").base, "nx.hello");
+        assert_eq!(PkgRef::parse("hello^dev").base, "hello");
     }
 
     #[test]
@@ -322,9 +308,9 @@ mod tests {
 
     #[test]
     fn selector_rev_is_extracted() {
-        assert_eq!(pkg_selector_rev("nx.hello@abc1234^dev"), Some("abc1234"));
-        assert_eq!(pkg_selector_rev("nx.hello^dev"), None);
-        assert_eq!(pkg_selector_rev("nx.hello"), None);
+        assert_eq!(PkgRef::parse("nx.hello@abc1234^dev").rev, Some("abc1234"));
+        assert_eq!(PkgRef::parse("nx.hello^dev").rev, None);
+        assert_eq!(PkgRef::parse("nx.hello").rev, None);
     }
 
     #[test]
@@ -401,6 +387,14 @@ mod tests {
         let inputs = BTreeMap::from([("nx".to_string(), "github:x/multiverse".to_string())]);
         assert_eq!(plan_run("nx.hello^dev", &inputs).unwrap().mvs_spec, None);
         assert_eq!(plan_run("nx.hello@daysBehind:3:2026-01-02", &inputs).unwrap().mvs_spec, None);
+    }
+
+    #[test]
+    fn run_rejects_invalid_identifiers_and_non_multiverse_revisions() {
+        let inputs = BTreeMap::from([("nixpkgs".to_string(), "github:NixOS/nixpkgs".to_string())]);
+        for package in ["hello@abc", "nixpkgs.hello@abc", "nixpkgs.hello;evil", "nixpkgs.hello^bad!", "pkgs.hello"] {
+            assert!(plan_run(package, &inputs).is_err(), "{package}");
+        }
     }
 
     #[test]

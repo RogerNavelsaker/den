@@ -450,6 +450,24 @@ fn merged_manifest_with(
     Ok((sources, merged, prov))
 }
 
+fn nix_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        if !dir.exists() { return Ok(()); }
+        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            if ty.is_dir() { visit(&path, out)?; }
+            else if path.extension().is_some_and(|x| x == "nix") { out.push(path); }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    visit(dir, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
 pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
     let mut buf = String::new();
     buf.push_str(env::consts::OS);
@@ -494,6 +512,13 @@ pub fn manifest_hash_hex(merged: &DenManifest, root: Option<&Path>) -> String {
     if let Ok(nix) = fs::read_to_string(base.join("den.nix")) {
         buf.push_str("nix:");
         buf.push_str(&nix);
+    }
+    if let Ok(files) = nix_files(&base) {
+        for path in files {
+            if path == base.join("den.nix") { continue; }
+            buf.push_str(&format!("nix-file:{}:", path.strip_prefix(&base).unwrap_or(&path).display()));
+            if let Ok(bytes) = fs::read(&path) { buf.push_str(&stable_hash_hex(&bytes)); }
+        }
     }
     stable_hash_hex(buf.as_bytes())
 }
@@ -628,16 +653,13 @@ fn read_part(path: &Path, scope: TrustScope, parts: &mut Vec<AllowPart>) -> Resu
     Ok(())
 }
 
-/// `is_primary` is true for the manifest being gated (and the global default). Tool files
-/// (`justfile`, `process-compose.yaml`, `secretspec.toml`) and repo-root siblings are hashed only for
-/// primary manifests; included manifests contribute their TOML, nested includes, and sibling `den.nix`.
+/// Sibling files of `den.toml` (and repo-root equivalents) that execute code; trust scope `Exec`.
+pub const EXEC_SIBLINGS: [&str; 5] = ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"];
+
 /// Files whose trust is `Exec` by name; everything else tracked is `Core`.
 fn is_exec_label(label: &str) -> bool {
     let name = Path::new(label).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    matches!(
-        name,
-        "justfile" | "Justfile" | "process-compose.yaml" | "process-compose.yml" | "secretspec.toml"
-    )
+    EXEC_SIBLINGS.contains(&name)
 }
 
 /// `is_primary` is true for the manifest being gated (and the global default). Tool files
@@ -667,12 +689,8 @@ fn append_allow_parts(
     }
     let mut siblings = vec![("den.nix", TrustScope::Core)];
     if is_primary {
-        siblings.extend([
-            ("den.lock", TrustScope::Core),
-            ("secretspec.toml", TrustScope::Exec),
-            ("justfile", TrustScope::Exec),
-            ("process-compose.yaml", TrustScope::Exec),
-        ]);
+        siblings.push(("den.lock", TrustScope::Core));
+        siblings.extend(EXEC_SIBLINGS.map(|n| (n, TrustScope::Exec)));
     }
     for (rel, scope) in siblings {
         let p = base_dir.join(rel);
@@ -680,11 +698,14 @@ fn append_allow_parts(
             read_part(&p, scope, parts)?;
         }
     }
+    for p in nix_files(base_dir)? {
+        if p != base_dir.join("den.nix") { read_part(&p, TrustScope::Core, parts)?; }
+    }
     // Repo-root siblings belong to the primary repo, not to the global default manifest in $HOME.
     let is_global_default = default_manifest_path().is_some_and(|d| canonical(&d) == canonical(manifest));
     if is_primary && !is_global_default {
         if let Some(repo_root) = base_dir.parent() {
-            for name in ["justfile", "Justfile", "process-compose.yaml", "process-compose.yml", "secretspec.toml"] {
+            for name in EXEC_SIBLINGS {
                 let p = repo_root.join(name);
                 if p.exists() {
                     read_part(&p, TrustScope::Exec, parts)?;
@@ -918,7 +939,7 @@ fn write_allow_record(canon: &Path, record: &AllowRecord) -> Result<(), String> 
 }
 
 /// Writes `body` to a sibling temp file and renames it over `path`, so readers never see a partial allow file.
-fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
+pub fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| {
