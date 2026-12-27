@@ -402,3 +402,82 @@ fn profile_is_emitted_natively_per_shell_and_in_json() {
     assert_eq!(json["profile"]["nu"], "alias n = 1");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hooks_are_sh_wrapped_everywhere_and_in_json_and_status_lists_profile_layers() {
+    let sb = Sandbox::new(
+        "lifecycle",
+        "packages = []\n[hooks]\non_enter = \"echo it's on\"\non_leave = \"echo bye\"\n[profile]\nbash = \"alias b=1\"\n",
+    );
+    sb.allow("work/repo");
+    for shell in ["bash", "zsh"] {
+        let act = stdout(&sb.den(&["env", "activate", "--shell", shell, "-q"]));
+        assert!(act.contains("sh -c 'echo it'\\''s on'\n"), "{act}");
+        let de = stdout(&sb.den(&["env", "deactivate", "--shell", shell]));
+        assert!(de.contains("sh -c 'echo bye'\n") && !de.lines().any(|l| l == "echo bye"), "{de}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--json", "env", "activate", "-q"]))).unwrap();
+    assert_eq!(json["hooks"]["on_enter"], "echo it's on");
+    assert_eq!(json["hooks"]["on_leave"], "echo bye");
+    let st: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--json", "env", "status"]))).unwrap();
+    assert_eq!(st["profile_layers"]["bash"], serde_json::json!(["repo"]));
+    assert!(st["overrides"].as_array().unwrap().is_empty());
+    let txt = stdout(&sb.den(&["env", "status"]));
+    assert!(txt.contains("Profile:") && txt.contains("bash"), "{txt}");
+}
+
+#[test]
+fn activate_json_omits_hooks_when_unset() {
+    let sb = Sandbox::new("nohooks", "packages = []\n");
+    sb.allow("work/repo");
+    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--json", "env", "activate", "-q"]))).unwrap();
+    assert!(json.get("hooks").is_none(), "{json}");
+}
+
+#[test]
+fn env_shell_applies_hook_and_profile_per_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new(
+        "envshell",
+        "packages = []\n[hooks]\non_enter = \"echo HOOK\"\n[profile]\ncommon = \"COMMON\"\nbash = \"BASH\"\nzsh = \"ZSH\"\nfish = \"FISH\"\nnu = \"NU\"\n",
+    );
+    sb.allow("work/repo");
+    let bin = sb.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let run_as = |name: &str| -> String {
+        let script = bin.join(name);
+        // Fake shell: dump args, the rcfile (bash) or $ZDOTDIR/.zshrc (zsh), and whether they exist.
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\nif [ \"$1\" = --rcfile ]; then cat \"$2\"; fi\nif [ -n \"$ZDOTDIR\" ]; then cat \"$ZDOTDIR/.zshrc\"; echo \"ZD:$ZDOTDIR\"; fi\nif [ \"$1\" = --rcfile ]; then echo \"RC:$2\"; fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_den"))
+            .args(["env", "shell"])
+            .current_dir(sb.path("work/repo"))
+            .env("HOME", sb.path("home"))
+            .env("SHELL", &script)
+            .env_remove("ZDOTDIR")
+            .env_remove("DEN_DEFAULT_MANIFEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let tmp_path = |out: &str, prefix: &str| PathBuf::from(out.lines().find_map(|l| l.strip_prefix(prefix)).unwrap());
+
+    let bash = run_as("bash");
+    assert!(bash.contains("--rcfile") && bash.contains("sh -c 'echo HOOK'\nCOMMON\nBASH\n"), "{bash}");
+    assert!(bash.contains(&format!("{}/.bashrc", sb.path("home").display())), "{bash}");
+    assert!(!tmp_path(&bash, "RC:").exists(), "bash temp rcfile not cleaned");
+
+    let zsh = run_as("zsh");
+    assert!(zsh.contains("sh -c 'echo HOOK'\nCOMMON\nZSH\n") && !zsh.contains("BASH"), "{zsh}");
+    assert!(!tmp_path(&zsh, "ZD:").exists(), "zsh temp ZDOTDIR not cleaned");
+
+    let fish = run_as("fish");
+    assert!(fish.contains("ARGS:-C sh -c 'echo HOOK'; FISH"), "{fish}");
+    let nu = run_as("nu");
+    assert!(nu.contains("ARGS:-e ^sh -c \"echo HOOK\"; NU"), "{nu}");
+}
