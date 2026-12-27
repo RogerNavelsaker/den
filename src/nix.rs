@@ -55,6 +55,53 @@ pub fn split_pkg_ref(pkg_ref: &str) -> Option<(&str, &str)> {
     Some((&pkg_ref[..idx], &pkg_ref[idx + 1..]))
 }
 
+/// Multiverse inputs: the conventional `mv` alias, or any flake URL naming `multiverse`.
+pub fn is_multiverse_input(alias: &str, url: &str) -> bool {
+    alias == "mv" || url.contains("multiverse")
+}
+
+/// All identifiers of a package ref (`alias`, dotted `name`, `output`) are valid Nix identifiers.
+pub fn valid_pkg_idents(alias: Option<&str>, name: &str, output: Option<&str>) -> bool {
+    alias.is_none_or(is_valid_nix_ident) && name.split('.').all(is_valid_nix_ident) && output.is_none_or(is_valid_nix_ident)
+}
+
+/// A package spec `<[alias.]name>[@rev][^output]` split into its parts.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct PkgRef<'a> {
+    /// `<[alias.]name>` without selectors.
+    pub base: &'a str,
+    /// `@rev` / `@daysBehind:..` selector; empty selectors are `None`.
+    pub rev: Option<&'a str>,
+    pub output: Option<&'a str>,
+}
+
+impl<'a> PkgRef<'a> {
+    pub fn parse(spec: &'a str) -> Self {
+        let (base, output) = match spec.split_once('^') {
+            Some((b, o)) => (b, Some(o)),
+            None => (spec, None),
+        };
+        let (base, rev) = match base.split_once('@') {
+            Some((b, r)) => (b, Some(r).filter(|r| !r.is_empty())),
+            None => (base, None),
+        };
+        PkgRef { base, rev, output }
+    }
+
+    /// `(alias, name)` when the base is `<alias>.<name>` or `<alias>:<name>`.
+    pub fn split_input(&self) -> Option<(&'a str, &'a str)> {
+        split_pkg_ref(self.base)
+    }
+
+    /// Every identifier in the spec is a valid Nix identifier.
+    pub fn idents_valid(&self) -> bool {
+        match self.split_input() {
+            Some((alias, name)) => valid_pkg_idents(Some(alias), name, self.output),
+            None => valid_pkg_idents(None, self.base, self.output),
+        }
+    }
+}
+
 pub fn extract_locked_url(meta_json: &str) -> Option<String> {
     let v: Value = serde_json::from_str(meta_json).ok()?;
     let base = v
@@ -63,13 +110,21 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
         .and_then(|u| u.as_str())
         .or_else(|| v.get("url").and_then(|u| u.as_str()))?;
     if let Some(rev) = v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()) {
+        if let Some(repo) = base.strip_prefix("github:") {
+            let (path, query) = repo.split_once('?').map_or((repo, ""), |(p, q)| (p, q));
+            let segments: Vec<_> = path.split('/').collect();
+            if segments.len() == 3 && segments[2] != rev {
+                let suffix = if query.is_empty() { String::new() } else { format!("?{query}") };
+                return Some(format!("github:{}/{}/{rev}{suffix}", segments[0], segments[1]));
+            }
+        }
         if !base.contains(rev) {
             let sep = if base.contains('?') { '&' } else { '?' };
             return Some(format!("{base}{sep}rev={rev}"));
         }
     }
     if let Some(hash) = v.get("locked").and_then(|l| l.get("narHash")).and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
-        if v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
+        if !base.contains("narHash=") && v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
             let sep = if base.contains('?') { '&' } else { '?' };
             return Some(format!("{base}{sep}narHash={}", hash.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")));
         }
@@ -102,11 +157,19 @@ fn extract_original_url(meta_json: &str) -> Option<String> {
         .or_else(|| extract_locked_url(meta_json))
 }
 
+/// Parses `<base_dir>/den.lock` into `alias -> metadata`; a missing file is an empty map.
+pub(crate) fn read_lock_map(base_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let lock_path = base_dir.join("den.lock");
+    match fs::read_to_string(&lock_path) {
+        Ok(raw) => toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("{}: {e}", lock_path.display())),
+    }
+}
+
 /// Locked URL for `alias` recorded in `<root>/.den/den.lock`, if any.
 pub fn locked_input_url(root: Option<&Path>, alias: &str) -> Option<String> {
-    let raw = fs::read_to_string(crate::manifest::den_dir(root).join("den.lock")).ok()?;
-    let locked: BTreeMap<String, String> = toml::from_str(&raw).ok()?;
-    locked.get(alias).and_then(|m| extract_locked_url(m))
+    read_lock_map(&den_dir(root)).ok()?.get(alias).and_then(|m| extract_locked_url(m))
 }
 
 pub fn read_cached_profile(merged: &DenManifest, root: Option<&Path>) -> Option<String> {
@@ -146,7 +209,7 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// input they are rejected instead of silently installing the tip.
 /// Nix helper: use the multiverse `fast` attr when it evaluates, else the slow one.
 pub(crate) const DEN_FAST_LET: &str =
-    "_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;";
+    "_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;";
 
 pub(crate) fn pkg_expr(
     p: &str,
@@ -180,6 +243,9 @@ fn pkg_expr_mode(
     is_mv: bool,
     fast: bool,
 ) -> Result<String, String> {
+    if !valid_pkg_idents(Some(alias), name, output) {
+        return Err(format!("invalid package identifier in '{p}'"));
+    }
     let out = output.map(|o| format!(".{o}")).unwrap_or_default();
     if !is_mv {
         if let Some(r) = rev {
@@ -207,12 +273,12 @@ fn pkg_expr_mode(
         Some(r) => {
             let escaped_r = nix_str_escape(r);
             format!(
-                "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out}) (({alias}.at {escaped_r}).{name}{out}))"
+                "(_denFast (({alias}.fast.at {escaped_r}).\"{name}\"{out} or null) (({alias}.at {escaped_r}).{name}{out}))"
             )
         }
         None if !fast => format!("({alias}.tip.{name}{out})"),
         None => format!(
-            "(_denFast ({alias}.fast.tip.\"{name}\"{out}) ({alias}.tip.{name}{out}))"
+            "(_denFast ({alias}.fast.tip.\"{name}\"{out} or null) ({alias}.tip.{name}{out}))"
         ),
     })
 }
@@ -228,14 +294,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         return Ok(Some(cpath));
     }
 
-    let lock_path = base_dir.join("den.lock");
-    let locked: BTreeMap<String, String> = if lock_path.exists() {
-        let raw = fs::read_to_string(&lock_path)
-            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?
-    } else {
-        BTreeMap::new()
-    };
+    let locked = read_lock_map(&base_dir)?;
 
     let mut input_lets = Vec::new();
     for (alias, url) in &merged.inputs {
@@ -245,7 +304,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         let locked_url = locked.get(alias).and_then(|m| extract_locked_url(m));
         let effective_url = locked_url.as_deref().unwrap_or(url.as_str());
         let escaped_url = nix_str_escape(effective_url);
-        if alias == "mv" || effective_url.contains("multiverse") {
+        if is_multiverse_input(alias, effective_url) {
             input_lets.push(format!(
                 "  {alias} = (builtins.getFlake {escaped_url}).multiverse.${{builtins.currentSystem}};"
             ));
@@ -259,36 +318,16 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     let mut pkg_exprs = Vec::new();
     let mut uses_mv = false;
     for p in &merged.packages {
-        let (base, output) = p
-            .split_once('^')
-            .map(|(b, o)| (b, Some(o)))
-            .unwrap_or((p.as_str(), None));
-        let (pkg_ref, rev) = base
-            .split_once('@')
-            .map(|(b, r)| (b, Some(r)))
-            .unwrap_or((base, None));
-        let Some((alias, name)) = split_pkg_ref(pkg_ref) else {
+        let pkg = PkgRef::parse(p);
+        let Some((alias, name)) = pkg.split_input() else {
             return Err(format!("package '{p}' must use '<input>.<pkg>' (e.g. 'nx.{p}')"));
         };
-        if !is_valid_nix_ident(alias) {
-            return Err(format!("invalid input alias '{alias}' in '{p}'"));
+        if !pkg.idents_valid() {
+            return Err(format!("invalid package identifier in '{p}'"));
         }
-        if !name.split('.').all(is_valid_nix_ident) {
-            return Err(format!("invalid package attribute '{name}' in '{p}'"));
-        }
-        if let Some(out) = output {
-            if !is_valid_nix_ident(out) {
-                return Err(format!("invalid output '{out}' in '{p}'"));
-            }
-        }
-        let is_mv = alias == "mv"
-            || merged
-                .inputs
-                .get(alias)
-                .map(|u| u.contains("multiverse"))
-                .unwrap_or(false);
+        let is_mv = merged.inputs.get(alias).is_some_and(|u| is_multiverse_input(alias, u)) || alias == "mv";
         uses_mv |= is_mv;
-        pkg_exprs.push(pkg_expr(p, alias, name, rev, output, is_mv)?);
+        pkg_exprs.push(pkg_expr(p, alias, name, pkg.rev, pkg.output, is_mv)?);
     }
 
     let pkg_list = pkg_exprs.join(" ");
@@ -367,26 +406,72 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     }
 }
 
+/// Runs `f` holding an exclusive `flock` on the `.den` directory. Every `build.lock` mutation goes
+/// through here, so stale-lock reclaim, acquisition and hand-off cannot interleave across processes.
+fn with_build_guard<T>(base_dir: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    let _ = fs::create_dir_all(base_dir);
+    let guard = fs::File::open(base_dir).ok()?;
+    guard.lock().ok()?;
+    let out = f();
+    let _ = guard.unlock();
+    Some(out)
+}
+
+fn lock_holder_pid(lock_path: &Path) -> Option<String> {
+    fs::read_to_string(lock_path).ok().map(|s| s.trim().to_string())
+}
+
+/// Takes `.den/build.lock` for this process. A lock whose recorded pid is dead (or unreadable) is
+/// reclaimed; a live holder makes this return `None`.
 pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf> {
     let base_dir = den_dir(root);
-    let _ = fs::create_dir_all(&base_dir);
     let lock_path = base_dir.join("build.lock");
-    if lock_path.exists() {
-        if let Ok(pid) = fs::read_to_string(&lock_path) {
-            let pid = pid.trim();
-            if !pid.is_empty() && !crate::shell::is_pid_alive(pid) {
-                let _ = fs::remove_file(&lock_path);
+    with_build_guard(&base_dir, || {
+        if let Some(pid) = lock_holder_pid(&lock_path) {
+            if crate::shell::is_pid_alive(&pid) {
+                return None;
             }
+            fs::remove_file(&lock_path).ok()?;
         }
-    }
-    match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = write!(f, "{}", std::process::id());
-            Some(lock_path)
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&lock_path).ok()?;
+        use std::io::Write;
+        write!(f, "{}", std::process::id()).ok()?;
+        Some(lock_path.clone())
+    })
+    .flatten()
+}
+
+/// Gives the lock this process holds to the background `child`. A child that already exited (fast
+/// failure) just releases the lock instead of leaving its dead pid behind.
+pub fn hand_off_build_lock(root: Option<&Path>, child_pid: u32) {
+    let base_dir = den_dir(root);
+    let lock_path = base_dir.join("build.lock");
+    let me = std::process::id().to_string();
+    with_build_guard(&base_dir, || {
+        if lock_holder_pid(&lock_path).as_deref() != Some(me.as_str()) {
+            return;
         }
-        Err(_) => None,
-    }
+        let child = child_pid.to_string();
+        if !crate::shell::is_pid_alive(&child) {
+            let _ = fs::remove_file(&lock_path);
+            return;
+        }
+        let tmp = base_dir.join(format!("build.lock.{me}.tmp"));
+        if fs::write(&tmp, &child).is_ok() && fs::rename(&tmp, &lock_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    });
+}
+
+/// Removes `.den/build.lock` if this process owns it.
+pub fn release_build_lock(root: Option<&Path>) {
+    let base_dir = den_dir(root);
+    let lock_path = base_dir.join("build.lock");
+    with_build_guard(&base_dir, || {
+        if lock_holder_pid(&lock_path).as_deref() == Some(std::process::id().to_string().as_str()) {
+            let _ = fs::remove_file(&lock_path);
+        }
+    });
 }
 
 /// Writes den.lock. `update` re-resolves every input and nixpkgs; otherwise existing entries whose
@@ -400,10 +485,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
     let previous: BTreeMap<String, String> = if update {
         BTreeMap::new()
     } else {
-        fs::read_to_string(base_dir.join("den.lock"))
-            .ok()
-            .and_then(|raw| toml::from_str(&raw).ok())
-            .unwrap_or_default()
+        read_lock_map(&base_dir).unwrap_or_default()
     };
     let mut locked = BTreeMap::new();
     for (alias, url) in &merged.inputs {
@@ -415,7 +497,7 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
             }
         }
         let out = Command::new("nix")
-            .args(["flake", "metadata", "--json", url])
+            .args(["flake", "metadata", "--json", "--", url])
             .output()
             .map_err(|e| format!("failed to run nix for '{alias}': {e}"))?;
         if !out.status.success() {
@@ -424,27 +506,24 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        locked.insert(
-            alias.clone(),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        );
+        let metadata = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        validate_locked_metadata(&metadata).map_err(|e| format!("lock failed for '{alias}': {e} metadata"))?;
+        locked.insert(alias.clone(), metadata);
         locked.insert(format!("url:{alias}"), url.clone());
     }
     if let Some(meta) = previous.get("nixpkgs").filter(|m| validate_locked_metadata(m).is_ok()) {
         locked.entry("nixpkgs".to_string()).or_insert_with(|| meta.clone());
     }
     if !locked.contains_key("nixpkgs") {
-        if let Ok(out) = Command::new("nix")
-            .args(["flake", "metadata", "--json", "nixpkgs"])
-            .output()
-        {
-            if out.status.success() {
-                locked.insert(
-                    "nixpkgs".to_string(),
-                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                );
-            }
+        let out = Command::new("nix")
+            .args(["flake", "metadata", "--json", "--", "nixpkgs"])
+            .output().map_err(|e| format!("lock failed for 'nixpkgs': {e}"))?;
+        if !out.status.success() {
+            return Err(format!("lock failed for 'nixpkgs': {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        let metadata = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        validate_locked_metadata(&metadata).map_err(|e| format!("lock failed for 'nixpkgs': {e} metadata"))?;
+        locked.insert("nixpkgs".to_string(), metadata);
     }
     locked.insert(
         "packages_hash".to_string(),
@@ -514,9 +593,7 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
     if !lock_path.exists() {
         return Err(format!("{} not found; run 'den input lock'", lock_path.display()));
     }
-    let raw = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    let locked: BTreeMap<String, String> =
-        toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let locked = read_lock_map(&den_dir(root))?;
     let mut issues: Vec<String> = merged
         .inputs
         .keys()
@@ -663,13 +740,7 @@ pub fn containerize(merged: &DenManifest, root: Option<&Path>, image: &str) -> R
         Some(sp) => sp,
         None => return Err("empty profile (no packages or den.nix)".to_string()),
     };
-    let locked: BTreeMap<String, String> = {
-        let lock_path = den_dir(root).join("den.lock");
-        match fs::read_to_string(&lock_path) {
-            Ok(raw) => toml::from_str(&raw).map_err(|e| format!("{}: {e}", lock_path.display()))?,
-            Err(_) => BTreeMap::new(),
-        }
-    };
+    let locked = read_lock_map(&den_dir(root))?;
     let expr = container_expr(&nixpkgs_prelude(&locked), &store_path, &name, &tag);
     let mut cmd = Command::new("nix");
     cmd.args(["build", "--impure", "--no-link", "--print-out-paths", "--expr", &expr]);
@@ -1011,13 +1082,26 @@ mod pin_tests {
     use super::*;
 
     #[test]
+    fn rejects_invalid_nix_identifiers() {
+        for (alias, name, output) in [("bad!", "hello", None), ("nx", "hello.bad!", None), ("nx", "hello", Some("bad!"))] {
+            assert!(pkg_expr("test", alias, name, None, output, true).is_err());
+        }
+    }
+
+    #[test]
+    fn locked_url_keeps_existing_ref_and_hash() {
+        assert_eq!(extract_locked_url(r#"{"locked":{"url":"github:o/r/main","rev":"abc"}}"#).as_deref(), Some("github:o/r/abc"));
+        assert_eq!(extract_locked_url(r#"{"locked":{"url":"https://x?narHash=existing","narHash":"sha256-abc"}}"#).as_deref(), Some("https://x?narHash=existing"));
+    }
+
+    #[test]
     fn pins_work_on_multiverse_inputs() {
-        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\") ((mv.at \"abc1234\").hello))");
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\" or null) ((mv.at \"abc1234\").hello))");
         assert_eq!(
             pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), None, true).unwrap(),
             "(mv.daysBehind \"2026-01-02\" 3).hello"
         );
-        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\") (mv.tip.hello))");
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\" or null) (mv.tip.hello))");
     }
 
     #[test]
@@ -1037,19 +1121,19 @@ mod pin_tests {
     fn multiverse_tip_and_rev_emit_fast_with_fallback_and_output() {
         assert_eq!(
             pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, None, true).unwrap(),
-            "(_denFast (nx.fast.tip.\"jetbrains.idea\") (nx.tip.jetbrains.idea))"
+            "(_denFast (nx.fast.tip.\"jetbrains.idea\" or null) (nx.tip.jetbrains.idea))"
         );
         assert_eq!(
             pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), None, true).unwrap(),
-            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\") ((nx.at \"abc\").jetbrains.idea))"
+            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\" or null) ((nx.at \"abc\").jetbrains.idea))"
         );
         assert_eq!(
             pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), true).unwrap(),
-            "(_denFast (nx.fast.tip.\"hello\".dev) (nx.tip.hello.dev))"
+            "(_denFast (nx.fast.tip.\"hello\".dev or null) (nx.tip.hello.dev))"
         );
         assert_eq!(
             pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), Some("dev"), true).unwrap(),
-            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev) ((nx.at \"abc\").hello.dev))"
+            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev or null) ((nx.at \"abc\").hello.dev))"
         );
     }
 
@@ -1068,6 +1152,28 @@ mod pin_tests {
 
     #[test]
     fn build_profile_defines_den_fast_helper() {
-        assert!(DEN_FAST_LET.contains("_denFast = f: s: if (builtins.tryEval f.outPath).success then f else s;"));
+        assert!(DEN_FAST_LET.contains("_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;"));
+    }
+
+    #[test]
+    fn build_lock_reclaims_dead_holder_and_respects_live_one() {
+        let dir = std::env::temp_dir().join(format!("den-buildlock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".den")).unwrap();
+        let lock = dir.join(".den/build.lock");
+        // Dead holder (pid 0 is never alive) is reclaimed.
+        fs::write(&lock, "0").unwrap();
+        assert_eq!(try_acquire_build_lock(Some(&dir)), Some(lock.clone()));
+        assert_eq!(fs::read_to_string(&lock).unwrap(), std::process::id().to_string());
+        // Live holder (this process) blocks a second acquire.
+        assert_eq!(try_acquire_build_lock(Some(&dir)), None);
+        // Hand-off to a dead child releases instead of recording its pid.
+        hand_off_build_lock(Some(&dir), 0);
+        assert!(!lock.exists());
+        // Release only removes a lock this process owns.
+        fs::write(&lock, "0").unwrap();
+        release_build_lock(Some(&dir));
+        assert!(lock.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

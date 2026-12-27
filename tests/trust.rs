@@ -106,9 +106,13 @@ fn den_lock_tamper_gates_but_envrc_does_not() {
 fn den_lock_refreshes_trust_when_previously_allowed() {
     let sb = Sandbox::new("lock-refresh");
     sb.allow();
-    // Empty PATH hides nix so `den input lock` writes den.lock without a network registry lookup.
+    // Provide deterministic metadata without a network registry lookup.
     let no_bin = sb.base.join("no-bin");
     fs::create_dir_all(&no_bin).unwrap();
+    let fake_nix = no_bin.join("nix");
+    fs::write(&fake_nix, "#!/bin/sh\necho '{\"locked\":{\"url\":\"github:o/r/abc\",\"rev\":\"abc\"}}'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&fake_nix, fs::Permissions::from_mode(0o755)).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_den"))
         .args(["input", "lock"])
         .current_dir(sb.repo())
@@ -432,7 +436,7 @@ fn init_does_not_trust_existing_siblings() {
 #[test]
 fn locked_untrusted_commands_gate_before_missing_lock() {
     let sb = Sandbox::new("locked-gate-order");
-    for args in [&["--locked", "task", "list"][..], &["--locked", "task", "exec"], &["--locked", "svc", "exec"], &["--locked", "secret", "exec"], &["--locked", "hub", "pull", "x", "--allow"]] {
+    for args in [&["--locked", "task", "list"][..], &["--locked", "task", "exec"], &["--locked", "svc", "exec"], &["--locked", "secret", "exec"]] {
         let out = sb.den(args);
         assert_eq!(out.status.code(), Some(3), "{args:?}: {}", stderr(&out));
     }
@@ -448,4 +452,42 @@ fn default_manifest_without_repo_is_gated() {
     fs::write(&default, "[scripts]\nx = 'echo unsafe'\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_den")).args(["task", "run", "x"]).current_dir(sb.home()).env("HOME", sb.home()).env("DEN_DEFAULT_MANIFEST", &default).output().unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+}
+
+#[test]
+fn nested_nix_import_changes_invalidate_core_trust() {
+    let sb = Sandbox::new("nested-nix");
+    sb.write_repo(".den/extra/default.nix", "{}\n");
+    sb.allow();
+    sb.write_repo(".den/extra/default.nix", "{ x = 1; }\n");
+    let out = sb.den(&["env", "activate"]);
+    assert!(gated(&out), "{}", stderr(&out));
+}
+
+#[test]
+fn alternate_service_and_justfile_names_invalidate_exec_only() {
+    for (i, path) in [".den/Justfile", ".den/process-compose.yml"].iter().enumerate() {
+        let sb = Sandbox::new(&format!("exec-names-{i}"));
+        sb.write_repo(path, "initial\n");
+        sb.allow();
+        sb.write_repo(path, "changed\n");
+        let out = sb.den(&["task", "run", "anything"]);
+        assert!(gated(&out), "{path}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn locked_hub_pull_allow_with_bad_lock_does_not_record_trust() {
+    let sb = Sandbox::new("locked-pull");
+    let hub = sb.base.join("hub");
+    fs::create_dir_all(hub.join("e")).unwrap();
+    fs::write(hub.join("e/den.toml"), "packages = [\"nx.hello\"]\n[inputs]\nnx = \"github:o/multiverse\"\n").unwrap();
+    let dir = sb.base.join("work/pulled");
+    fs::create_dir_all(&dir).unwrap();
+    let target = format!("{}:e", hub.display());
+    let out = den_in(&sb, &dir, &["--locked", "hub", "pull", &target, "--allow"]);
+    assert!(!out.status.success(), "expected --locked failure: {}", stderr(&out));
+    assert!(stderr(&out).contains("--locked failed"), "{}", stderr(&out));
+    let allowed = fs::read_to_string(sb.home().join(".config/den/allowed")).unwrap_or_default();
+    assert!(!allowed.contains("pulled"), "trust recorded despite --locked failure: {allowed}");
 }

@@ -173,7 +173,7 @@ pub fn render_deactivate_nu<'a>(keys: impl Iterator<Item = &'a String>, restored
     if let Some(p) = restored_path {
         out.push_str(&format!("load-env {{\"PATH\": ({} | split row (char esep))}}\n", nu_quote(p)));
     }
-    out.push_str("hide-env -i DEN_PATH_ADDED\nhide-env -i DEN_HOST\n");
+    out.push_str("hide-env -i DEN_PATH_ADDED\nhide-env -i DEN_HOST\nhide-env -i DEN_KEYS\n");
     for k in keys {
         out.push_str(&format!("hide-env -i {}\n", nu_quote(k)));
     }
@@ -194,7 +194,11 @@ pub fn direnv_hook_snippet(shell: &str) -> String {
             "        let d = (direnv export json | from json | default {})\n",
             "        for k in ($d | columns) { if ($d | get $k) == null { hide-env -i $k } }\n",
             "        let keep = ($d | columns | where {|k| ($d | get $k) != null })\n",
-            "        load-env ($d | select ...$keep)\n",
+            "        if not ($keep | is-empty) {\n",
+            "            mut values = ($d | select ...$keep)\n",
+            "            if 'PATH' in $keep { $values = ($values | update PATH ($values.PATH | split row (char esep))) }\n",
+            "            load-env $values\n",
+            "        }\n",
             "    }\n",
             "))\n"
         )
@@ -292,6 +296,13 @@ mod tests {
         let h = direnv_hook_snippet("nu");
         assert!(h.contains("hide-env -i $k"), "{h}");
         assert!(h.contains("== null"), "{h}");
+    }
+
+    #[test]
+    fn nu_hook_loads_only_nonempty_records_and_splits_path() {
+        let hook = direnv_hook_snippet("nu");
+        assert!(hook.contains("if not ($keep | is-empty)"));
+        assert!(hook.contains("$values.PATH | split row (char esep)"));
     }
 
     #[test]
