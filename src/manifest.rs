@@ -574,6 +574,7 @@ pub fn build_env(
     merged: &DenManifest,
     host: &str,
     store_path: Option<&str>,
+    den_dir: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in &merged.env {
@@ -582,7 +583,11 @@ pub fn build_env(
     out.insert("DEN_HOST".to_string(), host.to_string());
     if let Some(sp) = store_path {
         let cur_path = env::var("PATH").unwrap_or_default();
-        let bin_dir = format!("{sp}/bin");
+        // Prefer the stable `<den_dir>/env/bin` shortcut; fall back to the raw store path.
+        let bin_dir = match den_dir {
+            Some(d) if d.join("env").exists() => format!("{}/env/bin", d.display()),
+            _ => format!("{sp}/bin"),
+        };
         if cur_path.is_empty() {
             out.insert("PATH".to_string(), bin_dir.clone());
             out.insert("DEN_PATH_ADDED".to_string(), bin_dir);
@@ -615,10 +620,28 @@ mod path_added_tests {
     #[test]
     fn build_env_records_added_path_entry() {
         let m = DenManifest::default();
-        let env = build_env(&m, "127.0.0.1", Some("/nix/store/x-env"));
+        let env = build_env(&m, "127.0.0.1", Some("/nix/store/x-env"), None);
         assert_eq!(env.get("DEN_PATH_ADDED").map(String::as_str), Some("/nix/store/x-env/bin"));
         assert!(env["PATH"].starts_with("/nix/store/x-env/bin"));
-        assert!(!build_env(&m, "127.0.0.1", None).contains_key("DEN_PATH_ADDED"));
+        assert!(!build_env(&m, "127.0.0.1", None, None).contains_key("DEN_PATH_ADDED"));
+    }
+
+    #[test]
+    fn build_env_prefers_den_dir_env_shortcut() {
+        let m = DenManifest::default();
+        let dir = std::env::temp_dir().join(format!("den-pathadd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("env/bin")).unwrap();
+        let env = build_env(&m, "h", Some("/nix/store/x-env"), Some(&dir));
+        let want = format!("{}/env/bin", dir.display());
+        assert_eq!(env.get("DEN_PATH_ADDED"), Some(&want));
+        assert!(env["PATH"].starts_with(&format!("{want}:")) || env["PATH"] == want);
+        // Missing/dangling shortcut falls back to the store path.
+        let empty = dir.join("none");
+        fs::create_dir_all(&empty).unwrap();
+        let env = build_env(&m, "h", Some("/nix/store/x-env"), Some(&empty));
+        assert_eq!(env.get("DEN_PATH_ADDED").map(String::as_str), Some("/nix/store/x-env/bin"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
