@@ -409,9 +409,17 @@ fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit
                 return parse_mvs_search(&raw, alias);
             }
         }
-        let raw = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, q]))
-            .ok_or_else(|| format!("nix search {url} failed"))?;
-        return parse_nix_search(&raw, alias);
+        let searched = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, q]))
+            .and_then(|raw| parse_nix_search(&raw, alias).ok())
+            .filter(|h| !h.is_empty());
+        if let Some(hits) = searched {
+            return Ok(hits);
+        }
+        let expr = search::nixpkgs_attr_names_expr(&nix::nix_str_escape(url));
+        let fallback = capture_stdout(Command::new("nix").args(["eval", "--json", "--impure", "--expr", &expr]))
+            .and_then(|raw| search::parse_attr_names_hits(&raw, alias, q).ok())
+            .filter(|h| !h.is_empty());
+        return fallback.ok_or_else(|| format!("nix search {url} failed or found nothing"));
     }
     if inputs.iter().any(|(a, u)| nix::is_multiverse_input(a, u)) {
         let alias = multiverse_alias(inputs);
@@ -793,6 +801,7 @@ fn main() -> ExitCode {
             if base.starts_with("pkgs.") { return emit_err(json, "pkgs.* package references are unsupported; use a configured input or an unqualified name", 1); }
             if !pkg.idents_valid() { return emit_err(json, &format!("invalid package identifier in '{package}'"), 1); }
             let mut mv_select: Option<String> = None;
+            let mut nonmv_expr: Option<String> = None;
             let attr = match pkg.split_input() {
                 Some((alias, name)) => {
                     let inputs = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
@@ -812,7 +821,8 @@ fn main() -> ExitCode {
                         format!("{url}#multiverse.{}", search::system_attr())
                     } else {
                         if pkg.rev.is_some() { return emit_err(json, "revision selectors require a multiverse input", 1); }
-                        format!("{url}#{name}")
+                        nonmv_expr = Some(nix::non_multiverse_pkg_expr(&nix::nix_str_escape(&url), name, None));
+                        String::new()
                     }
                 }
                 None => { if pkg.rev.is_some() { return emit_err(json, "revision selectors require a multiverse input", 1); } format!("nixpkgs#{base}") },
@@ -823,7 +833,13 @@ fn main() -> ExitCode {
                 None => inner.to_string(),
             };
             let apply = apply.as_str();
-            let out = match Command::new("nix").args(["eval", "--json", "--apply", apply, "--", &attr]).output() {
+            let mut eval = Command::new("nix");
+            eval.args(["eval", "--json"]);
+            match &nonmv_expr {
+                Some(e) => eval.args(["--impure", "--expr", &format!("({inner}) ({e})")]),
+                None => eval.args(["--apply", apply, "--", &attr]),
+            };
+            let out = match eval.output() {
                 Ok(o) => o,
                 Err(e) => return emit_err(json, &e.to_string(), 1),
             };
