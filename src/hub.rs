@@ -223,21 +223,19 @@ pub fn scan_hub_envs(envs: &BTreeMap<String, String>, core_ok: bool, fetch: bool
 
 /// Resolves `<env-alias>.<name>` through `[envs]` first, then `<hub>:<name>` or a bare `<name>` via `split_target`.
 pub fn resolve_pull_target(target: &str, envs: &BTreeMap<String, String>) -> Result<(String, String), String> {
-    if let Some((alias, name)) = target.split_once('.') {
-        if let Some(url) = envs.get(alias) {
+    if let Some((alias, name)) = target.split_once('.')
+        && let Some(url) = envs.get(alias) {
             return Ok((url.clone(), name.to_string()));
         }
-    }
     split_target(target)
 }
 
 /// Splits `<hub>:<name>` on the last colon. A bare `<name>` uses the configured hub.
 pub fn split_target(target: &str) -> Result<(String, String), String> {
-    if let Some((hub, name)) = target.rsplit_once(':') {
-        if !hub.is_empty() && !name.contains('/') {
+    if let Some((hub, name)) = target.rsplit_once(':')
+        && !hub.is_empty() && !name.contains('/') {
             return Ok((hub.to_string(), name.to_string()));
         }
-    }
     let hub = configured_hub()
         .ok_or("no hub configured: set hub in ~/.config/den/config.toml or pass <hub>:<name>")?;
     Ok((hub, target.to_string()))
@@ -339,16 +337,14 @@ fn preflight_file(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn sync_file(src: &Path, dst: &Path, remove_missing: bool) -> Result<(), String> {
-    if let Ok(meta) = src.symlink_metadata() {
-        if meta.file_type().is_symlink() {
+    if let Ok(meta) = src.symlink_metadata()
+        && meta.file_type().is_symlink() {
             return Err(format!("refusing to copy symlink {}", src.display()));
         }
-    }
-    if let Ok(meta) = dst.symlink_metadata() {
-        if meta.file_type().is_symlink() {
+    if let Ok(meta) = dst.symlink_metadata()
+        && meta.file_type().is_symlink() {
             return Err(format!("refusing to overwrite symlink {}", dst.display()));
         }
-    }
     if src.is_file() {
         fs::copy(src, dst).map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
     } else if remove_missing && dst.exists() {

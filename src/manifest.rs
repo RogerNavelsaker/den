@@ -107,16 +107,13 @@ pub fn default_manifest_path() -> Option<PathBuf> {
         let pb = PathBuf::from(p);
         return Some(if pb.is_dir() { pb.join(".den/den.toml") } else { pb });
     }
-    if let Some(cfg_path) = default_config_path() {
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-                if let Some(def) = val.get("default").and_then(|v| v.as_str()) {
+    if let Some(cfg_path) = default_config_path()
+        && let Ok(raw) = fs::read_to_string(&cfg_path)
+            && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+                && let Some(def) = val.get("default").and_then(|v| v.as_str()) {
                     let pb = PathBuf::from(def);
                     return Some(if pb.is_dir() { pb.join(".den/den.toml") } else { pb });
                 }
-            }
-        }
-    }
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".den/den.toml"))
 }
 
@@ -215,8 +212,8 @@ pub fn resolve_repo_root(use_default: bool, repo: Option<&Path>) -> Option<PathB
 /// default manifest (`--base`, `DEN_DEFAULT_MANIFEST`, `den env default <path>`) living directly in `root`.
 pub fn manifest_for_root(root: &Path) -> PathBuf {
     let standard = root.join(".den/den.toml");
-    if !standard.exists() {
-        if let Some(def) = default_manifest_path() {
+    if !standard.exists()
+        && let Some(def) = default_manifest_path() {
             let def_root = def.parent().map(|d| {
                 if d.file_name().and_then(|f| f.to_str()) == Some(".den") { d.parent().unwrap_or(d) } else { d }
             });
@@ -224,7 +221,6 @@ pub fn manifest_for_root(root: &Path) -> PathBuf {
                 return def;
             }
         }
-    }
     standard
 }
 
@@ -361,11 +357,10 @@ pub fn merge_layer(dst: &mut DenManifest, src: DenManifest, origin: &str, prov: 
 }
 
 pub fn source_label(path: &Path, name: Option<&str>, is_base: bool) -> String {
-    if let Some(n) = name {
-        if !n.is_empty() {
+    if let Some(n) = name
+        && !n.is_empty() {
             return n.to_string();
         }
-    }
     if is_base {
         return "base".to_string();
     }
@@ -393,15 +388,15 @@ fn resolve_include(
         };
         return Ok(Some(if raw.is_dir() { raw.join(".den/den.toml") } else { raw }));
     }
-    if let Some((alias, name)) = inc.split_once('.') {
-        if let Some(hub_url) = envs.get(alias) {
+    if let Some((alias, name)) = inc.split_once('.')
+        && let Some(hub_url) = envs.get(alias) {
             return crate::hub::resolve_hub_include(name, hub_url, fetch);
         }
-    }
     let raw = base_dir.join(inc);
     Ok(Some(if raw.is_dir() { raw.join(".den/den.toml") } else { raw }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_with_includes(
     path: &Path,
     merged: &mut DenManifest,
@@ -479,13 +474,11 @@ fn merged_manifest_with(
         false
     };
 
-    if !no_default && !repo_no_default {
-        if let Some(def) = default_manifest_path() {
-            if def.exists() {
+    if !no_default && !repo_no_default
+        && let Some(def) = default_manifest_path()
+            && def.exists() {
                 load_with_includes(&def, &mut merged, &mut visited, &mut sources, &mut prov, "default", true, fetch)?;
             }
-        }
-    }
 
     if let Some(root) = repo_root {
         let repo_manifest = manifest_for_root(&root);
@@ -787,8 +780,8 @@ fn append_allow_parts(
     }
     // Repo-root siblings belong to the primary repo, not to the global default manifest in $HOME.
     let is_global_default = default_manifest_path().is_some_and(|d| canonical(&d) == canonical(manifest));
-    if is_primary && !is_global_default {
-        if let Some(repo_root) = base_dir.parent() {
+    if is_primary && !is_global_default
+        && let Some(repo_root) = base_dir.parent() {
             for name in EXEC_SIBLINGS {
                 let p = repo_root.join(name);
                 if p.exists() {
@@ -796,7 +789,6 @@ fn append_allow_parts(
                 }
             }
         }
-    }
     Ok(())
 }
 
@@ -817,11 +809,10 @@ fn build_allow_record(manifest: &Path, fetch: bool) -> Result<AllowRecord, Strin
     let mut visited = BTreeSet::new();
     // A repo with `no_default = true` ignores the global default, so its edits must not invalidate trust.
     let skip_default = load_manifest_strict(&manifest).is_ok_and(|m| m.no_default);
-    if let Some(def) = default_manifest_path().filter(|_| !skip_default) {
-        if def.exists() && canonical(&def) != manifest {
+    if let Some(def) = default_manifest_path().filter(|_| !skip_default)
+        && def.exists() && canonical(&def) != manifest {
             append_allow_parts(&canonical(&def), &mut parts, &mut visited, true, fetch)?;
         }
-    }
     append_allow_parts(&manifest, &mut parts, &mut visited, true, fetch)?;
     let files = parts
         .iter()
@@ -1062,11 +1053,10 @@ pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<boo
         .any(|v| v.decor().prefix().and_then(|p| p.as_str()).is_some_and(|p| p.contains('\n')));
     arr.push(package);
     // Only style the new item; existing items keep their comments and decor.
-    if was_empty || multiline {
-        if let Some(last) = arr.iter_mut().last() {
+    if (was_empty || multiline)
+        && let Some(last) = arr.iter_mut().last() {
             last.decor_mut().set_prefix("\n  ");
         }
-    }
     if was_empty {
         arr.set_trailing("\n");
         arr.set_trailing_comma(true);

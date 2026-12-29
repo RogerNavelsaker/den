@@ -123,9 +123,32 @@ fn retired_per_verb_flags_are_rejected() {
 #[test]
 fn shell_hook_and_completions_take_shell_kind() {
     let sb = Sandbox::new("shell-domain");
-    let out = sb.den(&["shell", "completions", "bash"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!out.stdout.is_empty());
+    for shell in ["bash", "zsh", "fish", "nu"] {
+        let out = sb.den(&["shell", "completions", shell]);
+        assert!(out.status.success(), "{shell}: {}", stderr(&out));
+        assert!(!out.stdout.is_empty(), "{shell}");
+    }
     let out = sb.den(&["shell", "completions", "tcsh"]);
     assert!(!out.status.success());
+}
+
+#[test]
+fn machine_output_flags_are_global_and_preserve_json() {
+    let sb = Sandbox::new("machine-output");
+    let json = sb.den(&["--json", "trust", "list"]);
+    for args in [&["--robot", "trust", "list"][..], &["trust", "list", "--robot"]] {
+        let output = sb.den(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert_eq!(output.stdout, json.stdout);
+    }
+    let toon = sb.den(&["trust", "list", "--format", "toon"]);
+    assert!(toon.status.success(), "{}", stderr(&toon));
+    let text = stdout(&toon);
+    assert!(text.contains("ok: true"), "{text}");
+    assert!(text.contains("environments:"), "{text}");
+    let error = sb.den(&["--format", "toon", "--repo", "missing", "trust", "list"]);
+    assert!(!error.status.success());
+    assert!(stdout(&error).contains("ok: false"));
+    let explicit_json = sb.den(&["--format", "toon", "--json", "trust", "list"]);
+    assert_eq!(explicit_json.stdout, json.stdout);
 }
