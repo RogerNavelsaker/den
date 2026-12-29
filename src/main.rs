@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 use std::process::{Command, ExitCode, Stdio};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::{generate, Shell};
-use clap_complete_nushell::Nushell;
+use rhizome::completions::{CompletionShell, generate_completions};
+use rhizome::ui::{diagnostic, DiagnosticLevel, Icon, Style};
+use rhizome::output::Envelope;
+use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 
 use crate::manifest::{
@@ -56,6 +58,25 @@ enum ExportFormat {
     Json,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OutputFormat { Toon }
+
+static TOON_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn print_json(text: String) {
+    if TOON_OUTPUT.load(Ordering::Relaxed) {
+        let value: serde_json::Value = serde_json::from_str(&text).expect("JSON output must be valid");
+        let output = if let Some(message) = value.get("error").and_then(|v| v.as_str()) {
+            Envelope::<()>::failure("error", message).to_toon()
+        } else {
+            Envelope::success(value).to_toon()
+        };
+        println!("{}", output.expect("JSON value serializes to TOON"));
+    } else {
+        println!("{text}");
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "den", version, about = "Flox-style stacked Nix + direnv developer environment CLI")]
 struct Cli {
@@ -79,6 +100,12 @@ struct Cli {
     /// Emit JSON output where the command supports it.
     #[arg(long, global = true)]
     json: bool,
+    /// Emit machine-readable JSON where supported.
+    #[arg(long, global = true)]
+    robot: bool,
+    /// Emit machine-readable TOON where supported.
+    #[arg(long = "format", value_enum, global = true)]
+    output_format: Option<OutputFormat>,
     #[command(subcommand)]
     command: Domain,
 }
@@ -404,11 +431,10 @@ fn capture_stdout(cmd: &mut Command) -> Option<String> {
 fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit>, String> {
     if let Some((alias, q)) = qualified_query(query, inputs) {
         let url = &inputs[alias];
-        if nix::is_multiverse_input(alias, url) {
-            if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", "--json", "--", q])) {
+        if nix::is_multiverse_input(alias, url)
+            && let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", "--json", "--", q])) {
                 return parse_mvs_search(&raw, alias);
             }
-        }
         let mut hits = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, q]))
             .and_then(|raw| parse_nix_search(&raw, alias).ok())
             .unwrap_or_default();
@@ -426,11 +452,10 @@ fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit
     }
     if inputs.iter().any(|(a, u)| nix::is_multiverse_input(a, u)) {
         let alias = multiverse_alias(inputs);
-        if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", "--json", "--", query])) {
-            if let Ok(hits) = parse_mvs_search(&raw, &alias) {
+        if let Some(raw) = capture_stdout(Command::new("mvs").args(["query", "search", "--json", "--", query]))
+            && let Ok(hits) = parse_mvs_search(&raw, &alias) {
                 return Ok(hits);
             }
-        }
     }
     if let Some(url) = inputs.get("nixpkgs") {
         let raw = capture_stdout(Command::new("nix").args(["search", "--json", "--", url, query]))
@@ -445,7 +470,7 @@ fn search_hits(inputs: &BTreeMap<String, String>, query: &str) -> Result<Vec<Hit
 /// Prints search hits as json, a table (TTY), or one ref per line.
 fn print_hits(hits: &[Hit], json: bool) {
     if json {
-        println!("{}", render_json(hits));
+        print_json(render_json(hits).to_string());
     } else if std::io::stdout().is_terminal() {
         print!("{}", render_table(hits));
     } else {
@@ -479,7 +504,7 @@ fn env_for(merged: &DenManifest, root: Option<&Path>) -> Result<BTreeMap<String,
 
 fn emit_err(use_json: bool, msg: &str, code: u8) -> ExitCode {
     if use_json {
-        println!("{}", json!({ "schema_version": 1, "error": msg }));
+        print_json(format!("{}", json!({ "schema_version": 1, "error": msg })));
     } else {
         eprintln!("den: {msg}");
     }
@@ -600,16 +625,18 @@ fn refresh_allow_after_lock(root: Option<&Path>, was_trusted: bool, lock_path: &
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
-    let bold = |s: &str| if use_color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
-    let green = |s: &str| if use_color { format!("\x1b[32m{s}\x1b[0m") } else { s.to_string() };
-    let yellow = |s: &str| if use_color { format!("\x1b[33m{s}\x1b[0m") } else { s.to_string() };
+    let toon = cli.output_format.is_some() && !cli.json && !cli.robot;
+    TOON_OUTPUT.store(toon, Ordering::Relaxed);
+    let json = cli.json || cli.robot || toon;
+    let style = Style::for_stdout();
+    let bold = |s: &str| style.heading(s);
+    let green = |s: &str| style.ok(s);
+    let yellow = |s: &str| style.warn(s);
 
-    if !cli.base {
-        if let Err(e) = validate_repo_arg(cli.repo.as_deref()) {
-            return emit_err(cli.json, &e, 1);
+    if !cli.base
+        && let Err(e) = validate_repo_arg(cli.repo.as_deref()) {
+            return emit_err(json, &e, 1);
         }
-    }
     let root = resolve_repo_root(cli.base, cli.repo.as_deref());
     let trust_root = root.clone().or_else(|| if cli.no_base { None } else {
         default_manifest_path().filter(|p| p.exists()).and_then(|p| {
@@ -619,7 +646,6 @@ fn main() -> ExitCode {
     });
     let target_path = target_manifest_path(cli.base, cli.repo.as_deref());
 
-    let json = cli.json;
     if cli.locked && command_needs_lock(&cli.command) {
         let scope = match &cli.command {
             Domain::Task { .. } | Domain::Secret { .. } | Domain::Svc { cmd: SvcCmd::Exec { .. } } => TrustScope::Exec,
@@ -650,11 +676,10 @@ fn main() -> ExitCode {
                 return emit_err(json, &format!("error creating {}: {e}", base_dir.display()), 1);
             }
             let gitignore = base_dir.join(".gitignore");
-            if !gitignore.exists() {
-                if let Err(e) = fs::write(&gitignore, ".cache\n.gc-root\nbuild.log\nbuild.lock\nenv\n") {
-                    eprintln!("den: warning: {}: {e}", gitignore.display());
+            if !gitignore.exists()
+                && let Err(e) = fs::write(&gitignore, ".cache\n.gc-root\nbuild.log\nbuild.lock\nenv\n") {
+                    eprintln!("den: {}", diagnostic(DiagnosticLevel::Warning, &format!("{}: {e}", gitignore.display()), Style::for_stderr()));
                 }
-            }
             // Only files this command creates are auto-trusted; pre-existing ones need explicit review.
             let repo_dir = root.as_deref().unwrap_or_else(|| Path::new("."));
             let siblings_exist = ["den.nix", "den.lock"].iter().chain(EXEC_SIBLINGS.iter()).any(|f| base_dir.join(f).symlink_metadata().is_ok())
@@ -675,7 +700,7 @@ fn main() -> ExitCode {
             let envrc_created = !envrc.exists();
             if envrc_created {
                 if let Err(e) = fs::write(&envrc, "eval \"$(den env activate --if-allowed --async)\"\n") {
-                    eprintln!("den: warning: {}: {e}", envrc.display());
+                    eprintln!("den: {}", diagnostic(DiagnosticLevel::Warning, &format!("{}: {e}", envrc.display()), Style::for_stderr()));
                 } else {
                     if !cli.quiet {
                         println!("{} {}", green("created"), envrc.display());
@@ -684,11 +709,10 @@ fn main() -> ExitCode {
             } else if !cli.quiet {
                 println!("{} exists; review and run 'direnv allow'", envrc.display());
             }
-            if manifest_created && !siblings_exist {
-                if let Err(e) = record_allow(&manifest) {
+            if manifest_created && !siblings_exist
+                && let Err(e) = record_allow(&manifest) {
                     return emit_err(json, &e.to_string(), 1);
                 }
-            }
             if siblings_exist { eprintln!("den: existing configuration requires review; run 'den trust allow'"); }
             if envrc_created && envrc.exists() {
                 let _ = Command::new("direnv").arg("allow").arg(&envrc).output();
@@ -702,13 +726,12 @@ fn main() -> ExitCode {
         Domain::Trust { cmd: TrustCmd::Allow } => match allow_current_dir(cli.base, cli.repo.as_deref()) {
             Ok(p) => {
                 let envrc = envrc_for_manifest(&p);
-                if let Some(ref e) = envrc {
-                    if e.exists() {
+                if let Some(ref e) = envrc
+                    && e.exists() {
                         let _ = Command::new("direnv").arg("allow").arg(e).output();
                     }
-                }
                 if json {
-                    println!("{}", json!({ "schema_version": 1, "allowed": p.display().to_string() }));
+                    print_json(format!("{}", json!({ "schema_version": 1, "allowed": p.display().to_string() })));
                 } else if !cli.quiet {
                     println!("{} {}", green("allowed"), p.display());
                 }
@@ -727,16 +750,15 @@ fn main() -> ExitCode {
                 Err(e) => return emit_err(json, &e.to_string(), 1),
             };
             let envrc = envrc_for_manifest(&manifest);
-            if let Some(ref e) = envrc {
-                if e.exists() {
+            if let Some(ref e) = envrc
+                && e.exists() {
                     let _ = Command::new("direnv").arg("deny").arg(e).output();
                 }
-            }
             if json {
-                println!(
+                print_json(format!(
                     "{}",
                     json!({ "schema_version": 1, "revoked": removed, "path": manifest.display().to_string() })
-                );
+                ));
             } else if !cli.quiet {
                 if removed {
                     println!("{} {}", yellow("revoked"), manifest.display());
@@ -751,11 +773,10 @@ fn main() -> ExitCode {
                 return emit_err(json, &e, 3);
             }
             let cache_file = den_dir(root.as_deref()).join(".cache");
-            if cache_file.exists() {
-                if let Err(e) = fs::remove_file(&cache_file) {
+            if cache_file.exists()
+                && let Err(e) = fs::remove_file(&cache_file) {
                     return emit_err(json, &format!("error removing {}: {e}", cache_file.display()), 1);
                 }
-            }
             let (_, merged, _) = match merged_manifest_strict(cli.base, cli.no_base, cli.repo.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return emit_err(json, &e, 1),
@@ -857,7 +878,7 @@ fn main() -> ExitCode {
                 Err(e) => return emit_err(json, &e, 1),
             };
             if json {
-                println!(
+                print_json(format!(
                     "{}",
                     json!({
                         "schema_version": 1,
@@ -867,7 +888,7 @@ fn main() -> ExitCode {
                         "description": info.description,
                         "homepage": info.homepage,
                     })
-                );
+                ));
             } else {
                 println!("{}", bold(&package));
                 if !info.version.is_empty() {
@@ -1052,12 +1073,13 @@ fn main() -> ExitCode {
         }
         Domain::Shell { cmd: ShellCmd::Completions { shell } } => {
             let mut cmd = Cli::command();
-            match shell {
-                ShellKind::Bash => generate(Shell::Bash, &mut cmd, "den", &mut std::io::stdout()),
-                ShellKind::Zsh => generate(Shell::Zsh, &mut cmd, "den", &mut std::io::stdout()),
-                ShellKind::Fish => generate(Shell::Fish, &mut cmd, "den", &mut std::io::stdout()),
-                ShellKind::Nu => generate(Nushell, &mut cmd, "den", &mut std::io::stdout()),
-            }
+            let shell = match shell {
+                ShellKind::Bash => CompletionShell::Bash,
+                ShellKind::Zsh => CompletionShell::Zsh,
+                ShellKind::Fish => CompletionShell::Fish,
+                ShellKind::Nu => CompletionShell::Nushell,
+            };
+            generate_completions(&mut cmd, shell, &mut std::io::stdout());
             ExitCode::SUCCESS
         }
         Domain::Shell { cmd: ShellCmd::Hook { shell } } => {
@@ -1075,7 +1097,7 @@ fn main() -> ExitCode {
             if json {
                 let srcs: Vec<String> = sources.iter().map(|(p, _)| p.display().to_string()).collect();
                 let layers: Vec<String> = sources.iter().map(|(_, n)| n.clone()).collect();
-                println!(
+                print_json(format!(
                     "{}",
                     json!({
                         "schema_version": 1,
@@ -1088,7 +1110,7 @@ fn main() -> ExitCode {
                         "overrides": prov.overrides,
                         "profile_layers": prov.profile,
                     })
-                );
+                ));
             } else if !cli.quiet {
                 println!("{}", bold("den env status"));
                 println!("  Sources ({}):", sources.len());
@@ -1138,11 +1160,10 @@ fn main() -> ExitCode {
                 let cached = read_cached_profile(&merged, root.as_deref());
                 if cached.is_none() {
                     let build_log = den_dir(root.as_deref()).join("build.log");
-                    if let Ok(meta) = fs::metadata(&build_log) {
-                        if meta.len() > 0 && !cli.quiet && !is_agent_or_ci() {
+                    if let Ok(meta) = fs::metadata(&build_log)
+                        && meta.len() > 0 && !cli.quiet && !is_agent_or_ci() {
                             eprintln!("den: last background build failed, see 'den svc logs --build'");
                         }
-                    }
                     if try_acquire_build_lock(root.as_deref()).is_some() {
                         if !cli.quiet && !is_agent_or_ci() {
                             eprintln!("⏳ den: building {} packages in background...", merged.packages.len());
@@ -1189,7 +1210,7 @@ fn main() -> ExitCode {
                 };
                 release_build_lock(root.as_deref());
                 if !cli.quiet && !is_agent_or_ci() && sp.is_some() {
-                    eprintln!("✓ den: profile ready in {}", format_duration(tb.elapsed()));
+                    eprintln!("{} den: profile ready in {}", Style::for_stderr().icon(Icon::Ok), format_duration(tb.elapsed()));
                 }
                 sp
             };
@@ -1197,9 +1218,9 @@ fn main() -> ExitCode {
                 let dur = format_duration(t0.elapsed());
                 let layer_names: Vec<&str> = sources.iter().map(|(_, n)| n.as_str()).collect();
                 if layer_names.is_empty() {
-                    eprintln!("✓ den: activated in {dur}");
+                    eprintln!("{} den: activated in {dur}", Style::for_stderr().icon(Icon::Ok));
                 } else {
-                    eprintln!("✓ den: activated [{}] in {dur}", layer_names.join(" → "));
+                    eprintln!("{} den: activated [{}] in {dur}", Style::for_stderr().icon(Icon::Ok), layer_names.join(" → "));
                 }
             }
             let mut env_map = build_env(&merged, &host, store_path.as_deref(), Some(&abs_den_dir(root.as_deref())));
@@ -1212,7 +1233,7 @@ fn main() -> ExitCode {
                 if merged.hooks.on_enter.is_some() || merged.hooks.on_leave.is_some() {
                     payload["hooks"] = json!(merged.hooks);
                 }
-                println!("{payload}");
+                print_json(format!("{payload}"));
             } else if matches!(shell, ShellKind::Nu) {
                 print!("{}", shell::render_activate_nu(&env_map, merged.hooks.on_enter.as_deref(), merged.profile.nu.as_deref()));
             } else if matches!(shell, ShellKind::Fish) {
@@ -1287,10 +1308,10 @@ fn main() -> ExitCode {
                         return emit_err(json, &e, 1);
                     }
                     if json {
-                        println!(
+                        print_json(format!(
                             "{}",
                             json!({ "schema_version": 1, "package": package, "added": added, "path": p.display().to_string() })
-                        );
+                        ));
                     } else if cli.quiet {
                     } else if added {
                         println!("{} {package} to {}", green("added"), p.display());
@@ -1315,10 +1336,10 @@ fn main() -> ExitCode {
                         return emit_err(json, &e.to_string(), 1);
                     }
                     if json {
-                        println!(
+                        print_json(format!(
                             "{}",
                             json!({ "schema_version": 1, "package": package, "removed": removed, "path": p.display().to_string() })
-                        );
+                        ));
                     } else if removed {
                         if !cli.quiet {
                             println!("{} {package} from {}", green("removed"), p.display());
@@ -1406,7 +1427,7 @@ fn main() -> ExitCode {
                     Err(e) => return emit_err(json, &e, 1),
                 };
                 if json {
-                    println!("{}", json!({ "schema_version": 1, "inputs": merged.inputs }));
+                    print_json(format!("{}", json!({ "schema_version": 1, "inputs": merged.inputs })));
                 } else {
                     for (k, v) in &merged.inputs {
                         println!("{k} = {v}");
@@ -1415,11 +1436,10 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             InputCmd::Lock { check } => {
-                if !check {
-                    if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
+                if !check
+                    && let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                         return emit_err(json, &e, 3);
                     }
-                }
                 let trusted = core_gate_passes(trust_root.as_deref());
                 let (_, merged, _) = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), trusted) {
                     Ok(v) => v,
@@ -1429,7 +1449,7 @@ fn main() -> ExitCode {
                     return match check_lock(&merged, root.as_deref(), trusted) {
                         Ok(missing) if missing.is_empty() => {
                             if json {
-                                println!("{}", json!({ "schema_version": 1, "ok": true, "missing": [], "issues": [] }));
+                                print_json(format!("{}", json!({ "schema_version": 1, "ok": true, "missing": [], "issues": [] })));
                             } else {
                                 println!("{} den.lock is up to date", green("ok"));
                             }
@@ -1437,7 +1457,7 @@ fn main() -> ExitCode {
                         }
                         Ok(missing) => {
                             if json {
-                                println!("{}", json!({ "schema_version": 1, "ok": false, "missing": missing, "issues": missing }));
+                                print_json(format!("{}", json!({ "schema_version": 1, "ok": false, "missing": missing, "issues": missing })));
                             } else {
                                 eprintln!("den: den.lock issues: {}", missing.join(", "));
                             }
@@ -1453,10 +1473,10 @@ fn main() -> ExitCode {
                             return emit_err(json, &e, 1);
                         }
                         if json {
-                            println!(
+                            print_json(format!(
                                 "{}",
                                 json!({ "schema_version": 1, "lock_file": lock_path.display().to_string(), "inputs": count })
-                            );
+                            ));
                         } else if !cli.quiet {
                             println!("{} {} ({count} inputs)", green("wrote"), lock_path.display());
                         }
@@ -1481,7 +1501,7 @@ fn main() -> ExitCode {
                     .iter()
                     .map(|h| json!({ "ref": h.reference(), "hub": h.hub, "name": h.name }))
                     .collect();
-                println!("{}", json!({ "schema_version": 1, "hub_envs": hub_envs }));
+                print_json(format!("{}", json!({ "schema_version": 1, "hub_envs": hub_envs })));
             } else if std::io::stdout().is_terminal() {
                 print!("{}", hub::render_envs_table(&hubs));
             } else {
@@ -1501,7 +1521,7 @@ fn main() -> ExitCode {
                 .filter(|p| query.as_deref().is_none_or(|q| p.contains(q)))
                 .collect();
             if json {
-                println!("{}", json!({ "schema_version": 1, "environments": local }));
+                print_json(format!("{}", json!({ "schema_version": 1, "environments": local })));
             } else {
                 for p in &local {
                     println!("{p}");
@@ -1867,7 +1887,7 @@ fn main() -> ExitCode {
             }
 
             if json {
-                println!(
+                print_json(format!(
                     "{}",
                     json!({
                         "schema_version": 1,
@@ -1884,7 +1904,7 @@ fn main() -> ExitCode {
                         "checks": checks.iter().map(DoctorCheck::to_json).collect::<Vec<_>>(),
                         "hints": hints,
                     })
-                );
+                ));
             } else if !cli.quiet {
                 println!("{}", bold("den env doctor"));
                 for c in &checks {
@@ -1994,7 +2014,7 @@ fn main() -> ExitCode {
                     }
                 }
                 if json {
-                    println!("{}", json!({ "schema_version": 1, "scripts": scripts, "recipes": recipes }));
+                    print_json(format!("{}", json!({ "schema_version": 1, "scripts": scripts, "recipes": recipes })));
                 } else {
                     if !scripts.is_empty() {
                         println!("scripts:");
@@ -2039,7 +2059,7 @@ fn main() -> ExitCode {
                 Err(e) => return emit_err(json, &e.0, e.1),
             };
             match if json { ExportFormat::Json } else { format } {
-                ExportFormat::Json => println!("{}", json!({ "schema_version": 1, "env": env_map })),
+                ExportFormat::Json => print_json(format!("{}", json!({ "schema_version": 1, "env": env_map }))),
                 ExportFormat::Dotenv => {
                     for (k, v) in &env_map {
                         println!("{k}={}", shell::dotenv_value(v));
@@ -2059,10 +2079,10 @@ fn main() -> ExitCode {
             match build_and_link(&merged, root.as_deref(), &out) {
                 Ok(sp) => {
                     if json {
-                        println!(
+                        print_json(format!(
                             "{}",
                             json!({ "schema_version": 1, "store_path": sp, "out": out.display().to_string() })
-                        );
+                        ));
                     } else {
                         println!("{} {} -> {sp}", green("built"), out.display());
                     }
@@ -2082,10 +2102,10 @@ fn main() -> ExitCode {
             match publish_profile(&merged, root.as_deref(), cache) {
                 Ok((cache_name, sp)) => {
                     if json {
-                        println!(
+                        print_json(format!(
                             "{}",
                             json!({ "schema_version": 1, "cache": cache_name, "store_path": sp })
-                        );
+                        ));
                     } else {
                         println!("{} {sp} -> {cache_name}", green("published"));
                     }
@@ -2123,10 +2143,10 @@ fn main() -> ExitCode {
                 None
             };
             if json {
-                println!(
+                print_json(format!(
                     "{}",
                     json!({ "schema_version": 1, "image": tag, "stream_script": stream_script })
-                );
+                ));
             } else if let Some(l) = loader {
                 println!("{} {tag} via {l} -> {stream_script}", green("loaded"));
             } else {
@@ -2141,11 +2161,10 @@ fn main() -> ExitCode {
                 .unwrap_or_default();
             // A manifest-defined [envs] URL is untrusted input: gate before cloning it.
             let via_alias = target.split_once('.').is_some_and(|(alias, _)| envs.contains_key(alias));
-            if via_alias {
-                if let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
+            if via_alias
+                && let Err(e) = ensure_repo_allowed(trust_root.as_deref(), TrustScope::Core, false) {
                     return emit_err(json, &e, 3);
                 }
-            }
             let dest = match hub::pull(&target, &dest_root, force, &envs) {
                 Ok(d) => d,
                 Err(e) => {
@@ -2198,11 +2217,10 @@ fn main() -> ExitCode {
             let Some(repo_root) = root.clone() else {
                 return emit_err(json, ".den/den.toml not found", 1);
             };
-            if publish {
-                if let Err(e) = ensure_repo_allowed(Some(&repo_root), TrustScope::Core, false) {
+            if publish
+                && let Err(e) = ensure_repo_allowed(Some(&repo_root), TrustScope::Core, false) {
                     return emit_err(json, &e, 3);
                 }
-            }
             match hub::push(target.as_deref(), &repo_root) {
                 Ok(true) if !cli.quiet => {
                     println!("{} {}", green("pushed"), target.as_deref().unwrap_or("(configured hub)"))
@@ -2233,11 +2251,10 @@ fn main() -> ExitCode {
                 let Some(cfg) = default_config_path() else {
                     return emit_err(json, "HOME not set", 1);
                 };
-                if let Some(parent) = cfg.parent() {
-                    if let Err(e) = fs::create_dir_all(parent) {
+                if let Some(parent) = cfg.parent()
+                    && let Err(e) = fs::create_dir_all(parent) {
                         return emit_err(json, &e.to_string(), 1);
                     }
-                }
                 let abs = fs::canonicalize(&p).unwrap_or(p);
                 let existing = match fs::read_to_string(&cfg) {
                     Ok(text) => text,
@@ -2249,12 +2266,12 @@ fn main() -> ExitCode {
                 if let Err(e) = crate::manifest::write_atomic(&cfg, &doc.to_string()) {
                     return emit_err(json, &format!("error writing {}: {e}", cfg.display()), 1);
                 }
-                if json { println!("{}", json!({"schema_version": 1, "default": abs})); } else if !cli.quiet { println!("{} default base den -> {}", green("set"), abs.display()); }
+                if json { print_json(format!("{}", json!({"schema_version": 1, "default": abs}))); } else if !cli.quiet { println!("{} default base den -> {}", green("set"), abs.display()); }
                 ExitCode::SUCCESS
             } else {
                 match default_manifest_path() {
                     Some(p) => {
-                        if json { println!("{}", json!({"schema_version": 1, "default": p})); } else if !cli.quiet { println!("{}", p.display()); }
+                        if json { print_json(format!("{}", json!({"schema_version": 1, "default": p}))); } else if !cli.quiet { println!("{}", p.display()); }
                         ExitCode::SUCCESS
                     }
                     None => {

@@ -123,12 +123,11 @@ pub fn extract_locked_url(meta_json: &str) -> Option<String> {
             return Some(format!("{base}{sep}rev={rev}"));
         }
     }
-    if let Some(hash) = v.get("locked").and_then(|l| l.get("narHash")).and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
-        if !base.contains("narHash=") && v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
+    if let Some(hash) = v.get("locked").and_then(|l| l.get("narHash")).and_then(|h| h.as_str()).filter(|h| !h.is_empty())
+        && !base.contains("narHash=") && v.get("locked").and_then(|l| l.get("rev")).and_then(|r| r.as_str()).is_none_or(|r| r.is_empty()) {
             let sep = if base.contains('?') { '&' } else { '?' };
             return Some(format!("{base}{sep}narHash={}", hash.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")));
         }
-    }
     Some(base.to_string())
 }
 
@@ -286,11 +285,10 @@ fn pkg_expr_mode(
 /// Atomically points `<base_dir>/env` at `store_path`. Refuses to replace a real directory.
 pub fn link_env_shortcut(base_dir: &Path, store_path: &str) -> Result<std::path::PathBuf, String> {
     let link = base_dir.join("env");
-    if let Ok(md) = link.symlink_metadata() {
-        if !md.file_type().is_symlink() && md.is_dir() {
+    if let Ok(md) = link.symlink_metadata()
+        && !md.file_type().is_symlink() && md.is_dir() {
             return Err(format!("{} is a directory; refusing to replace it with the env symlink", link.display()));
         }
-    }
     fs::create_dir_all(base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
     let tmp = base_dir.join(format!(".env.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
@@ -511,13 +509,12 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
     };
     let mut locked = BTreeMap::new();
     for (alias, url) in &merged.inputs {
-        if let Some(meta) = previous.get(alias) {
-            if previous.get(&format!("url:{alias}")) == Some(url) && validate_locked_metadata(meta).is_ok() {
+        if let Some(meta) = previous.get(alias)
+            && previous.get(&format!("url:{alias}")) == Some(url) && validate_locked_metadata(meta).is_ok() {
                 locked.insert(alias.clone(), meta.clone());
                 locked.insert(format!("url:{alias}"), url.clone());
                 continue;
             }
-        }
         let out = Command::new("nix")
             .args(["flake", "metadata", "--json", "--", url])
             .output()
@@ -623,22 +620,20 @@ pub fn check_lock(merged: &DenManifest, root: Option<&Path>, fetch: bool) -> Res
         .map(|k| format!("missing:{k}"))
         .collect();
     for (alias, url) in &merged.inputs {
-        if let Some(meta) = locked.get(alias) {
-            if let Err(why) = validate_locked_metadata(meta) {
+        if let Some(meta) = locked.get(alias)
+            && let Err(why) = validate_locked_metadata(meta) {
                 issues.push(format!("{why}:{alias}"));
             }
-        }
         // Compare against the manifest URL recorded at lock time; only legacy locks
         // without `url:<alias>` fall back to the flake metadata's original URL.
         let recorded = locked
             .get(&format!("url:{alias}"))
             .cloned()
             .or_else(|| locked.get(alias).and_then(|meta| extract_original_url(meta)));
-        if let Some(locked_url) = recorded {
-            if &locked_url != url {
+        if let Some(locked_url) = recorded
+            && &locked_url != url {
                 issues.push(format!("drift:{alias}"));
             }
-        }
     }
     for k in locked.keys() {
         if let Some(alias) = k.strip_prefix("env:").or_else(|| k.strip_prefix("env_url:")) {
