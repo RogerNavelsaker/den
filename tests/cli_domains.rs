@@ -87,7 +87,7 @@ fn base_flags_accept_old_and_new_spellings() {
 #[test]
 fn json_is_global_before_or_after_the_verb() {
     let sb = Sandbox::new("json");
-    for args in [&["--json", "trust", "list"][..], &["trust", "list", "--json"], &["trust", "--json", "list"]] {
+    for args in [&["--format", "json", "trust", "list"][..], &["trust", "list", "--format", "json"], &["trust", "--format", "json", "list"]] {
         let out = sb.den(args);
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         let doc: serde_json::Value = serde_json::from_str(stdout(&out).trim()).expect("trust list --json is not JSON");
@@ -135,7 +135,7 @@ fn shell_hook_and_completions_take_shell_kind() {
 #[test]
 fn machine_output_flags_are_global_and_preserve_json() {
     let sb = Sandbox::new("machine-output");
-    let json = sb.den(&["--json", "trust", "list"]);
+    let json = sb.den(&["--format", "json", "trust", "list"]);
     for args in [&["--robot", "trust", "list"][..], &["trust", "list", "--robot"]] {
         let output = sb.den(args);
         assert!(output.status.success(), "{args:?}: {}", stderr(&output));
@@ -149,6 +149,6 @@ fn machine_output_flags_are_global_and_preserve_json() {
     let error = sb.den(&["--format", "toon", "--repo", "missing", "trust", "list"]);
     assert!(!error.status.success());
     assert!(stdout(&error).contains("ok: false"));
-    let explicit_json = sb.den(&["--format", "toon", "--json", "trust", "list"]);
+    let explicit_json = sb.den(&["--format", "toon", "--robot", "trust", "list"]);
     assert_eq!(explicit_json.stdout, json.stdout);
 }

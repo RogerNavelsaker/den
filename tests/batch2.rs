@@ -99,7 +99,7 @@ fn export_quotes_dotenv_and_honors_global_json() {
     assert!(text.contains("A=\"x y\"\n"), "{text}");
     assert!(text.contains("B=\"\\$HOME #c\"\n"), "{text}");
     assert!(text.contains("C=\"q\\\"uote\"\n"), "{text}");
-    let out = sb.den(&["--json", "env", "export"]);
+    let out = sb.den(&["--format", "json", "env", "export"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["env"]["A"], "x y");
     assert!(!sb.den(&["env", "export", "yaml"]).status.success());
@@ -115,7 +115,7 @@ fn locked_only_applies_to_environment_commands() {
     let out = sb.den(&["--locked", "env", "export"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("--locked failed"), "{}", stderr(&out));
-    let out = sb.den(&["--locked", "--json", "env", "export"]);
+    let out = sb.den(&["--locked", "--format", "json", "env", "export"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert!(v["error"].as_str().unwrap().contains("--locked failed"), "{v}");
 }
@@ -125,10 +125,10 @@ fn quiet_silences_status_and_revoke_reports_accurately() {
     let sb = Sandbox::new("quiet", BASIC);
     let out = sb.den(&["-q", "trust", "allow"]);
     assert!(out.status.success() && stdout(&out).is_empty(), "{}", stdout(&out));
-    let out = sb.den(&["--json", "trust", "revoke"]);
+    let out = sb.den(&["--format", "json", "trust", "revoke"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["revoked"], true);
-    let out = sb.den(&["--json", "trust", "revoke"]);
+    let out = sb.den(&["--format", "json", "trust", "revoke"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["revoked"], false);
     let out = sb.den(&["trust", "revoke"]);
@@ -139,7 +139,7 @@ fn quiet_silences_status_and_revoke_reports_accurately() {
 #[test]
 fn json_errors_for_gate_failures() {
     let sb = Sandbox::new("json-gate", BASIC);
-    let out = sb.den(&["--json", "pkg", "show", "nx.hello"]);
+    let out = sb.den(&["--format", "json", "pkg", "show", "nx.hello"]);
     assert_eq!(out.status.code(), Some(3));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert!(v["error"].is_string(), "{v}");
@@ -174,7 +174,7 @@ fn pkg_search_propagates_manifest_errors() {
 #[test]
 fn doctor_fails_when_required_tools_missing() {
     let sb = Sandbox::new("doctor", BASIC);
-    let out = sb.cmd(&["env", "doctor", "--json"]).env("PATH", "").output().unwrap();
+    let out = sb.cmd(&["env", "doctor", "--format", "json"]).env("PATH", "").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["direnv"], false);
@@ -184,7 +184,7 @@ fn doctor_fails_when_required_tools_missing() {
 fn doctor_detects_den_dir_justfile() {
     let sb = Sandbox::new("doctor-just", BASIC);
     fs::write(sb.repo().join(".den/justfile"), "x:\n\ttrue\n").unwrap();
-    let out = sb.cmd(&["env", "doctor", "--json"]).env("PATH", "").output().unwrap();
+    let out = sb.cmd(&["env", "doctor", "--format", "json"]).env("PATH", "").output().unwrap();
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     let just = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == "just").unwrap();
     assert_eq!(just["configured"], true);
@@ -222,7 +222,7 @@ fn empty_editor_falls_back_to_vi() {
 fn include_expands_tilde_via_home() {
     let sb = Sandbox::new("tilde", "packages = []\ninclude = [\"~/inc.toml\"]\n");
     fs::write(sb.home().join("inc.toml"), "[env]\nFROM_INC = \"yes\"\n").unwrap();
-    let out = sb.allowed(&["--json", "env", "export"]);
+    let out = sb.allowed(&["--format", "json", "env", "export"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["env"]["FROM_INC"], "yes");

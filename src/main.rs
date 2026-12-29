@@ -59,7 +59,11 @@ enum ExportFormat {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum OutputFormat { Toon }
+enum OutputFormat {
+    Table,
+    Json,
+    Toon,
+}
 
 static TOON_OUTPUT: AtomicBool = AtomicBool::new(false);
 
@@ -97,13 +101,10 @@ struct Cli {
     /// pin a per-system closure graph. Run 'den input lock' to refresh the file.
     #[arg(long = "locked", global = true)]
     locked: bool,
-    /// Emit JSON output where the command supports it.
-    #[arg(long, global = true)]
-    json: bool,
-    /// Emit machine-readable JSON where supported.
+    /// Emit machine-readable JSON where supported (overrides --format).
     #[arg(long, global = true)]
     robot: bool,
-    /// Emit machine-readable TOON where supported.
+    /// Output format (table, json, or toon).
     #[arg(long = "format", value_enum, global = true)]
     output_format: Option<OutputFormat>,
     #[command(subcommand)]
@@ -625,9 +626,9 @@ fn refresh_allow_after_lock(root: Option<&Path>, was_trusted: bool, lock_path: &
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let toon = cli.output_format.is_some() && !cli.json && !cli.robot;
+    let toon = !cli.robot && matches!(cli.output_format, Some(OutputFormat::Toon));
     TOON_OUTPUT.store(toon, Ordering::Relaxed);
-    let json = cli.json || cli.robot || toon;
+    let json = cli.robot || matches!(cli.output_format, Some(OutputFormat::Json | OutputFormat::Toon));
     let style = Style::for_stdout();
     let bold = |s: &str| style.heading(s);
     let green = |s: &str| style.ok(s);
