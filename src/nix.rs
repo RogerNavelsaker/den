@@ -422,15 +422,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         link_env_shortcut(&base_dir, &store_path)?;
         Ok(Some(store_path))
     } else {
-        let _ = fs::create_dir_all(&base_dir);
-        let log_path = base_dir.join("build.log");
-        let log_hint = if fs::write(&log_path, &out.stderr).is_ok() {
-            Some(log_path)
-        } else {
-            None
-        };
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(format_nix_build_error(&err, log_hint.as_deref()))
+        Err(write_build_log_and_format_error(&base_dir, &out.stderr))
     }
 }
 
@@ -788,15 +780,7 @@ pub fn containerize(merged: &DenManifest, root: Option<&Path>, image: &str) -> R
     let out = cmd.output().map_err(|e| format!("failed to run nix: {e}"))?;
     let base_dir = den_dir(root);
     if !out.status.success() {
-        let _ = fs::create_dir_all(&base_dir);
-        let log_path = base_dir.join("build.log");
-        let log_hint = if fs::write(&log_path, &out.stderr).is_ok() {
-            Some(log_path)
-        } else {
-            None
-        };
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format_nix_build_error(&err, log_hint.as_deref()));
+        return Err(write_build_log_and_format_error(&base_dir, &out.stderr));
     }
     let _ = fs::remove_file(base_dir.join("build.log"));
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -830,6 +814,18 @@ pub fn load_image(stream_script: &str) -> Result<&'static str, String> {
     Ok(loader)
 }
 
+fn write_build_log_and_format_error(base_dir: &Path, stderr: &[u8]) -> String {
+    let _ = fs::create_dir_all(base_dir);
+    let log_path = base_dir.join("build.log");
+    let log_hint = if fs::write(&log_path, stderr).is_ok() {
+        Some(log_path)
+    } else {
+        None
+    };
+    let err = String::from_utf8_lossy(stderr);
+    format_nix_build_error(&err, log_hint.as_deref())
+}
+
 /// Formats a concise `nix build failed:` error message from Nix's stderr,
 /// extracting the root `error:` line and pointing to `log_path` when available.
 pub fn format_nix_build_error(stderr: &str, log_path: Option<&Path>) -> String {
@@ -846,10 +842,10 @@ pub fn format_nix_build_error(stderr: &str, log_path: Option<&Path>) -> String {
     let mut root_idx: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
-        if let Some(rest) = t.strip_prefix("error:") {
-            if !rest.trim().is_empty() {
-                root_idx = Some(i);
-            }
+        if let Some(rest) = t.strip_prefix("error:")
+            && !rest.trim().is_empty()
+        {
+            root_idx = Some(i);
         }
     }
 
@@ -875,8 +871,8 @@ pub fn format_nix_build_error(stderr: &str, log_path: Option<&Path>) -> String {
             .into_iter()
             .rev()
             .map(|l| {
-                if l.len() > 200 {
-                    format!("{}...", &l[..200])
+                if l.chars().count() > 200 {
+                    format!("{}...", l.chars().take(200).collect::<String>())
                 } else {
                     l.to_string()
                 }
@@ -1358,5 +1354,13 @@ mod error_tests {
     fn handles_empty_stderr() {
         let msg = format_nix_build_error("   \n  ", Some(Path::new(".den/build.log")));
         assert_eq!(msg, "nix build failed (no output)\nsee '.den/build.log' for full nix output");
+    }
+
+    #[test]
+    fn truncates_long_multibyte_lines_safely() {
+        let long_utf8 = "é".repeat(250);
+        let msg = format_nix_build_error(&long_utf8, None);
+        assert!(msg.ends_with("..."), "{msg}");
+        assert_eq!(msg.chars().count(), "nix build failed:\n".chars().count() + 203);
     }
 }
