@@ -400,6 +400,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
                 thread::sleep(Duration::from_millis(100));
             }
             eprint!("\r\x1b[2K");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
         }))
     } else {
         None
@@ -421,8 +422,15 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         link_env_shortcut(&base_dir, &store_path)?;
         Ok(Some(store_path))
     } else {
+        let _ = fs::create_dir_all(&base_dir);
+        let log_path = base_dir.join("build.log");
+        let log_hint = if fs::write(&log_path, &out.stderr).is_ok() {
+            Some(log_path)
+        } else {
+            None
+        };
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!("nix build failed:\n{}", err.trim()))
+        Err(format_nix_build_error(&err, log_hint.as_deref()))
     }
 }
 
@@ -778,9 +786,19 @@ pub fn containerize(merged: &DenManifest, root: Option<&Path>, image: &str) -> R
     cmd.args(["build", "--impure", "--no-link", "--print-out-paths", "--expr", &expr]);
     apply_nix_options(&mut cmd, merged);
     let out = cmd.output().map_err(|e| format!("failed to run nix: {e}"))?;
+    let base_dir = den_dir(root);
     if !out.status.success() {
-        return Err(format!("nix build failed:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+        let _ = fs::create_dir_all(&base_dir);
+        let log_path = base_dir.join("build.log");
+        let log_hint = if fs::write(&log_path, &out.stderr).is_ok() {
+            Some(log_path)
+        } else {
+            None
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format_nix_build_error(&err, log_hint.as_deref()));
     }
+    let _ = fs::remove_file(base_dir.join("build.log"));
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -810,6 +828,64 @@ pub fn load_image(stream_script: &str) -> Result<&'static str, String> {
         return Err(format!("{loader} load failed"));
     }
     Ok(loader)
+}
+
+/// Formats a concise `nix build failed:` error message from Nix's stderr,
+/// extracting the root `error:` line and pointing to `log_path` when available.
+pub fn format_nix_build_error(stderr: &str, log_path: Option<&Path>) -> String {
+    let trimmed = stderr.trim();
+    let hint = log_path
+        .map(|p| format!("\nsee '{}' for full nix output", p.display()))
+        .unwrap_or_default();
+
+    if trimmed.is_empty() {
+        return format!("nix build failed (no output){hint}");
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut root_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("error:") {
+            if !rest.trim().is_empty() {
+                root_idx = Some(i);
+            }
+        }
+    }
+
+    let summary = if let Some(idx) = root_idx {
+        let root_line = lines[idx].trim();
+        if let Some(next) = lines.get(idx + 1).map(|l| l.trim()) {
+            if next.starts_with("at ") && next.len() <= 120 {
+                format!("{root_line}\n{next}")
+            } else {
+                root_line.to_string()
+            }
+        } else {
+            root_line.to_string()
+        }
+    } else {
+        let tail: Vec<String> = lines
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|l| {
+                if l.len() > 200 {
+                    format!("{}...", &l[..200])
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        tail.join("\n")
+    };
+
+    format!("nix build failed:\n{summary}{hint}")
 }
 
 #[cfg(test)]
@@ -1239,5 +1315,48 @@ mod pin_tests {
         assert!(err.contains("directory"), "{err}");
         assert!(link.is_dir() && !link.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_attribute_missing_without_stack_trace() {
+        let long_paths = format!("5| paths = [ {} ];", "pkgs.foo ".repeat(100));
+        let stderr = format!(
+            "error:\n\
+             \x20      … while calling the 'derivationStrict' builtin\n\
+             \x20        at <nix/derivation-internal.nix>:9:12:\n\
+             \x20      … while evaluating derivation 'den-env'\n\
+             \x20        whose name attribute is located at /nix/store/abc-source/pkgs/stdenv/generic/make-derivation.nix:336:7\n\
+             \x20      … from call site\n\
+             \x20        at «string»:5:10:\n\
+             \x20           {long_paths}\n\
+             \x20      error: attribute 'nonexistent_pkg' missing\n\
+             \x20      at «string»:5:19:"
+        );
+        let msg = format_nix_build_error(&stderr, Some(Path::new(".den/build.log")));
+        assert!(msg.contains("error: attribute 'nonexistent_pkg' missing"), "{msg}");
+        assert!(msg.contains("at «string»:5:19:"), "{msg}");
+        assert!(msg.contains("see '.den/build.log' for full nix output"), "{msg}");
+        assert!(!msg.contains("derivationStrict"), "{msg}");
+        assert!(!msg.contains("paths = ["), "{msg}");
+    }
+
+    #[test]
+    fn falls_back_to_last_lines_when_no_error_line() {
+        let stderr = "line one\nline two\nline three\nline four\n";
+        let msg = format_nix_build_error(stderr, None);
+        assert!(!msg.contains("line one"), "{msg}");
+        assert!(msg.contains("line two\nline three\nline four"), "{msg}");
+        assert!(!msg.contains("build.log"), "{msg}");
+    }
+
+    #[test]
+    fn handles_empty_stderr() {
+        let msg = format_nix_build_error("   \n  ", Some(Path::new(".den/build.log")));
+        assert_eq!(msg, "nix build failed (no output)\nsee '.den/build.log' for full nix output");
     }
 }
