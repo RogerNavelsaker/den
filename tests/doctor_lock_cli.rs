@@ -15,6 +15,17 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("home")).unwrap();
         fs::create_dir_all(base.join("work/repo")).unwrap();
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in ["nix", "direnv"] {
+            let path = bin.join(tool);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         Sandbox { base }
     }
 
@@ -23,10 +34,16 @@ impl Sandbox {
     }
 
     fn den(&self, args: &[&str]) -> Output {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![self.base.join("bin")];
+        paths.extend(std::env::split_paths(&path_var));
+        let joined_path = std::env::join_paths(paths).unwrap();
+
         Command::new(env!("CARGO_BIN_EXE_den"))
             .args(args)
             .current_dir(self.repo())
             .env("HOME", self.base.join("home"))
+            .env("PATH", joined_path)
             .env_remove("DEN_DEFAULT_MANIFEST")
             .output()
             .expect("failed to run den")
