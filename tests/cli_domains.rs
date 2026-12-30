@@ -123,7 +123,7 @@ fn retired_per_verb_flags_are_rejected() {
 #[test]
 fn shell_hook_and_completions_take_shell_kind() {
     let sb = Sandbox::new("shell-domain");
-    for shell in ["bash", "zsh", "fish", "nu"] {
+    for shell in ["bash", "zsh", "fish", "nushell"] {
         let out = sb.den(&["shell", "completions", shell]);
         assert!(out.status.success(), "{shell}: {}", stderr(&out));
         assert!(!out.stdout.is_empty(), "{shell}");

@@ -158,6 +158,8 @@ enum Domain {
         #[command(subcommand)]
         cmd: ShellCmd,
     },
+    /// Print CLI capability schema.
+    Capabilities,
 }
 
 #[derive(Subcommand)]
@@ -377,7 +379,10 @@ enum ShellCmd {
     /// Print shell hook for bash, zsh, fish, or nu.
     Hook { shell: ShellKind },
     /// Generate shell completions (bash, zsh, fish, nu).
-    Completions { shell: ShellKind },
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
 }
 
 /// Removes `out` only when it is a symlink; errors on any other existing file type.
@@ -1072,14 +1077,25 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Domain::Capabilities => {
+            let mode = if cli.robot || matches!(cli.output_format, Some(OutputFormat::Json)) {
+                rhizome::output::OutputMode::Json
+            } else if matches!(cli.output_format, Some(OutputFormat::Toon)) {
+                rhizome::output::OutputMode::Toon
+            } else {
+                rhizome::output::OutputMode::Table
+            };
+            let schema = rhizome::capabilities::from_clap("den", &Cli::command());
+            match rhizome::capabilities::format_capabilities(&schema, mode) {
+                Ok(rendered) => {
+                    println!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => emit_err(json, &e.to_string(), 1),
+            }
+        }
         Domain::Shell { cmd: ShellCmd::Completions { shell } } => {
             let mut cmd = Cli::command();
-            let shell = match shell {
-                ShellKind::Bash => CompletionShell::Bash,
-                ShellKind::Zsh => CompletionShell::Zsh,
-                ShellKind::Fish => CompletionShell::Fish,
-                ShellKind::Nu => CompletionShell::Nushell,
-            };
             generate_completions(&mut cmd, shell, &mut std::io::stdout());
             ExitCode::SUCCESS
         }
