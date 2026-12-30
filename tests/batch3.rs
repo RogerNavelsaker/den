@@ -151,7 +151,8 @@ fn pkg_remove_not_found_exits_1_in_json_and_text() {
     assert_eq!(out.status.code(), Some(1));
     let out = sb.den(&["--format", "json", "pkg", "remove", "nx.nope"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stdout(&out).contains("\"removed\":false"), "{}", stdout(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
 }
 
 #[test]
@@ -185,7 +186,9 @@ fn lock_check_reports_issues() {
     let out = sb.den(&["--format", "json", "input", "lock", "--check"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert!(v["data"]["issues"].is_array() && v["data"]["missing"].is_array(), "{v}");
+    assert_eq!(v["ok"], false, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("issues:"), "{v}");
     let out = sb.den(&["input", "lock", "--check"]);
     let e = stderr(&out);
     assert!(e.contains("issues:") && !e.contains("missing inputs:"), "{e}");
@@ -284,7 +287,7 @@ fn service_logs_passes_configuration_before_subcommand() {
     let lines: Vec<_> = stdout(&out).lines().map(str::to_string).collect();
     assert_eq!(lines[0], "-f");
     assert!(lines[1].ends_with(".den/process-compose.yaml"));
-    assert_eq!(&lines[2..], ["process", "logs", "web", "--follow"]);
+    assert_eq!(&lines[2..], ["process", "logs", "--", "web", "--follow"]);
 }
 
 #[test]

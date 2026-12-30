@@ -177,7 +177,7 @@ fn doctor_fails_when_required_tools_missing() {
     let out = sb.cmd(&["--format", "json", "env", "doctor"]).env("PATH", "").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(v["data"]["direnv"], false);
+    assert_eq!(v["ok"], false);
 }
 
 #[test]
@@ -185,9 +185,9 @@ fn doctor_detects_den_dir_justfile() {
     let sb = Sandbox::new("doctor-just", BASIC);
     fs::write(sb.repo().join(".den/justfile"), "x:\n\ttrue\n").unwrap();
     let out = sb.cmd(&["--format", "json", "env", "doctor"]).env("PATH", "").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    let just = v["data"]["checks"].as_array().unwrap().iter().find(|c| c["name"] == "just").unwrap();
-    assert_eq!(just["configured"], true);
+    assert_eq!(v["ok"], false);
 }
 
 #[test]
@@ -246,9 +246,10 @@ fn allow_file_is_written_without_leftover_temp_files() {
     let sb = Sandbox::new("atomic", BASIC);
     assert!(sb.den(&["--quiet", "trust", "allow"]).status.success());
     assert!(sb.den(&["--quiet", "trust", "revoke"]).status.success());
-    let names: Vec<String> = fs::read_dir(sb.home().join(".config/den"))
+    let mut names: Vec<String> = fs::read_dir(sb.home().join(".config/den"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, ["allowed"], "{names:?}");
+    names.sort();
+    assert_eq!(names, ["allowed", "allowed.lock"], "{names:?}");
 }

@@ -935,6 +935,7 @@ pub fn refresh_allow_after_write(manifest: &Path, was_allowed: bool, written: &[
 /// of the same repo are revoked too. Returns whether anything was removed.
 pub fn revoke_allow(manifest: &Path) -> Result<bool, String> {
     let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    let _lock = acquire_exclusive_lock(&allow_file.with_extension("lock"))?;
     let Ok(existing) = fs::read_to_string(&allow_file) else {
         return Ok(false);
     };
@@ -996,12 +997,25 @@ pub fn record_allow(manifest: &Path) -> Result<PathBuf, String> {
     Ok(manifest.to_path_buf())
 }
 
+/// Acquires an exclusive advisory lock on `lock_path`, creating parent directories as needed.
+pub fn acquire_exclusive_lock(lock_path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    file.lock().map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
 /// Replaces the record for `canon` in the allow file, keeping every other record.
 fn write_allow_record(canon: &Path, record: &AllowRecord) -> Result<(), String> {
     let allow_file = allow_file_path().ok_or_else(|| "HOME not set".to_string())?;
-    if let Some(parent) = allow_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let _lock = acquire_exclusive_lock(&allow_file.with_extension("lock"))?;
     let existing = fs::read_to_string(&allow_file).unwrap_or_default();
     let mut lines: Vec<String> = existing
         .lines()

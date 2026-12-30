@@ -428,13 +428,13 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
 
 /// Runs `f` holding an exclusive `flock` on the `.den` directory. Every `build.lock` mutation goes
 /// through here, so stale-lock reclaim, acquisition and hand-off cannot interleave across processes.
-fn with_build_guard<T>(base_dir: &Path, f: impl FnOnce() -> T) -> Option<T> {
-    let _ = fs::create_dir_all(base_dir);
-    let guard = fs::File::open(base_dir).ok()?;
-    guard.lock().ok()?;
+fn with_build_guard<T>(base_dir: &Path, f: impl FnOnce() -> T) -> Result<T, String> {
+    fs::create_dir_all(base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
+    let guard = fs::File::open(base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
+    guard.lock().map_err(|e| format!("flock {}: {e}", base_dir.display()))?;
     let out = f();
     let _ = guard.unlock();
-    Some(out)
+    Ok(out)
 }
 
 fn lock_holder_pid(lock_path: &Path) -> Option<String> {
@@ -446,19 +446,28 @@ fn lock_holder_pid(lock_path: &Path) -> Option<String> {
 pub fn try_acquire_build_lock(root: Option<&Path>) -> Option<std::path::PathBuf> {
     let base_dir = den_dir(root);
     let lock_path = base_dir.join("build.lock");
-    with_build_guard(&base_dir, || {
+    match with_build_guard(&base_dir, || {
         if let Some(pid) = lock_holder_pid(&lock_path) {
             if crate::shell::is_pid_alive(&pid) {
-                return None;
+                return Ok(None);
             }
-            fs::remove_file(&lock_path).ok()?;
+            fs::remove_file(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
         }
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&lock_path).ok()?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
         use std::io::Write;
-        write!(f, "{}", std::process::id()).ok()?;
-        Some(lock_path.clone())
-    })
-    .flatten()
+        write!(f, "{}", std::process::id()).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        Ok(Some(lock_path.clone()))
+    }) {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) | Err(e) => {
+            eprintln!("den: build lock error: {e}");
+            None
+        }
+    }
 }
 
 /// Gives the lock this process holds to the background `child`. A child that already exited (fast

@@ -81,13 +81,32 @@ pub fn checkout_hub(spec: &str, update: bool) -> Result<PathBuf, String> {
         if let Some(parent) = dir.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
+        let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_dir = parent.join(format!(
+            ".tmp-clone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let status = Command::new("git")
             .args(["clone", "--quiet", &remote_url(spec)])
-            .arg(&dir)
+            .arg(&tmp_dir)
             .status()
-            .map_err(|e| format!("failed to run git: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                format!("failed to run git: {e}")
+            })?;
         if !status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
             return Err(format!("git clone of {spec} failed"));
+        }
+        if let Err(e) = fs::rename(&tmp_dir, &dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if !dir.join(".git").exists() {
+                return Err(format!("{}: {e}", dir.display()));
+            }
         }
         return Ok(dir);
     }
@@ -259,8 +278,32 @@ pub fn pull(target: &str, dest_root: &Path, force: bool, envs: &BTreeMap<String,
         preflight_file(&src.join(f), &dest.join(f))?;
     }
     fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut to_remove: Vec<PathBuf> = Vec::new();
     for f in ENTRY_FILES {
-        sync_file(&src.join(f), &dest.join(f), force)?;
+        let src_file = src.join(f);
+        let dst_file = dest.join(f);
+        if src_file.is_file() {
+            let tmp_file = dest.join(format!(".tmp-{f}-{pid}"));
+            if let Err(e) = fs::copy(&src_file, &tmp_file) {
+                for (t, _) in &staged {
+                    let _ = fs::remove_file(t);
+                }
+                let _ = fs::remove_file(&tmp_file);
+                return Err(format!("{} -> {}: {e}", src_file.display(), dst_file.display()));
+            }
+            staged.push((tmp_file, dst_file));
+        } else if force && dst_file.exists() {
+            to_remove.push(dst_file);
+        }
+    }
+    for (tmp_file, dst_file) in staged {
+        fs::rename(&tmp_file, &dst_file)
+            .map_err(|e| format!("{} -> {}: {e}", tmp_file.display(), dst_file.display()))?;
+    }
+    for dst_file in to_remove {
+        fs::remove_file(&dst_file).map_err(|e| format!("{}: {e}", dst_file.display()))?;
     }
     Ok(dest)
 }
