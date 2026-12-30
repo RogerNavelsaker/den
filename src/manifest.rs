@@ -622,8 +622,8 @@ mod path_added_tests {
     #[test]
     fn build_env_prefers_den_dir_env_shortcut() {
         let m = DenManifest::default();
-        let dir = std::env::temp_dir().join(format!("den-pathadd-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let dir = tmp.path().to_path_buf();
         fs::create_dir_all(dir.join("env/bin")).unwrap();
         let env = build_env(&m, "h", Some("/nix/store/x-env"), Some(&dir));
         let want = format!("{}/env/bin", dir.display());
@@ -1013,14 +1013,9 @@ fn write_allow_record(canon: &Path, record: &AllowRecord) -> Result<(), String> 
     write_atomic(&allow_file, &format!("{}\n", lines.join("\n")))
 }
 
-/// Writes `body` to a sibling temp file and renames it over `path`, so readers never see a partial allow file.
+/// Writes `body` atomically to `path`, so readers never see a partial file.
 pub fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    rhizome::jsonl::atomic_write(path, body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn allow_current_dir(use_default: bool, repo: Option<&Path>) -> Result<PathBuf, String> {
@@ -1061,7 +1056,7 @@ pub fn add_package_preserving_comments(path: &Path, package: &str) -> Result<boo
         arr.set_trailing("\n");
         arr.set_trailing_comma(true);
     }
-    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_atomic(path, &doc.to_string())?;
     Ok(true)
 }
 
@@ -1078,7 +1073,7 @@ pub fn remove_package_preserving_comments(path: &Path, package: &str) -> Result<
     if arr.len() == before {
         return Ok(false);
     }
-    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_atomic(path, &doc.to_string())?;
     Ok(true)
 }
 
@@ -1094,7 +1089,7 @@ pub fn add_input_preserving_comments(path: &Path, alias: &str, url: &str) -> Res
         .as_table_mut()
         .ok_or_else(|| format!("{}: 'inputs' is not a table", path.display()))?;
     tbl.insert(alias, toml_edit::value(url));
-    fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_atomic(path, &doc.to_string())?;
     Ok(())
 }
 
@@ -1108,7 +1103,7 @@ pub fn remove_input_preserving_comments(path: &Path, alias: &str) -> Result<bool
     };
     let removed = tbl.remove(alias).is_some();
     if removed {
-        fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_atomic(path, &doc.to_string())?;
     }
     Ok(removed)
 }

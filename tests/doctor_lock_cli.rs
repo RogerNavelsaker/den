@@ -55,8 +55,10 @@ fn doctor_json_reports_core_and_configured_checks() {
     fs::write(sb.repo().join(".den/den.toml"), "packages = [\"mv.hello\"]\n").unwrap();
     fs::write(sb.repo().join("justfile"), "default:\n\techo hi\n").unwrap();
 
-    let out = sb.den(&["env", "doctor", "--format", "json"]);
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
+    let out = sb.den(&["--format", "json", "env", "doctor"]);
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
+    assert_eq!(env["ok"], true);
+    let doc = &env["data"];
 
     // Existing top-level keys are kept.
     assert_eq!(doc["schema_version"], 1);
@@ -89,10 +91,12 @@ fn doctor_json_reports_core_and_configured_checks() {
 #[test]
 fn doctor_json_without_manifest_hints_at_init() {
     let sb = Sandbox::new("nomanifest");
-    let out = sb.den(&["env", "doctor", "--format", "json"]);
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
+    let out = sb.den(&["--format", "json", "env", "doctor"]);
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor --json must print JSON");
+    assert_eq!(env["ok"], true);
+    let doc = &env["data"];
     assert_eq!(doc["manifest"], false);
-    assert_eq!(check(&doc, "mvs")["configured"], false);
+    assert_eq!(check(doc, "mvs")["configured"], false);
     assert!(doc["hints"].as_array().unwrap().iter().any(|h| h.as_str().unwrap().contains(".den/den.toml")));
 }
 

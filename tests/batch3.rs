@@ -43,7 +43,7 @@ impl Sandbox {
     }
 
     fn allow(&self, rel: &str) {
-        let out = self.run_in(&self.path(rel), &["trust", "allow", "-q"]);
+        let out = self.run_in(&self.path(rel), &["--quiet", "trust", "allow"]);
         assert!(out.status.success(), "{}", stderr(&out));
     }
 }
@@ -88,11 +88,11 @@ fn task_with_relative_repo_runs_scripts_and_justfile_and_lists() {
     assert!(stdout(&out).contains("script-ran"));
 
     // `just --list` is only consulted when a justfile exists; scripts listed otherwise.
-    let out = sb.run_in(&work, &["-r", "repo", "task", "list", "--format", "json"]);
+    let out = sb.run_in(&work, &["-r", "repo", "--format", "json", "task", "list"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(v["scripts"], serde_json::json!(["hello"]), "{v}");
-    assert_eq!(v["recipes"], serde_json::json!([]));
+    assert_eq!(v["data"]["scripts"], serde_json::json!(["hello"]), "{v}");
+    assert_eq!(v["data"]["recipes"], serde_json::json!([]));
     let out = sb.run_in(&work, &["-r", "repo", "task", "list"]);
     assert!(stdout(&out).contains("hello"), "{}", stdout(&out));
 }
@@ -109,9 +109,9 @@ fn task_with_relative_repo_finds_justfile_once() {
     let out = sb.run_in(&work, &["-r", "repo", "task", "run", "build"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("just-ran"));
-    let out = sb.run_in(&work, &["-r", "repo", "task", "list", "--format", "json"]);
+    let out = sb.run_in(&work, &["-r", "repo", "--format", "json", "task", "list"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(v["recipes"], serde_json::json!(["build"]), "{v}");
+    assert_eq!(v["data"]["recipes"], serde_json::json!(["build"]), "{v}");
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn lock_check_reports_issues() {
     let out = sb.den(&["--format", "json", "input", "lock", "--check"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert!(v["issues"].is_array() && v["missing"].is_array(), "{v}");
+    assert!(v["data"]["issues"].is_array() && v["data"]["missing"].is_array(), "{v}");
     let out = sb.den(&["input", "lock", "--check"]);
     let e = stderr(&out);
     assert!(e.contains("issues:") && !e.contains("missing inputs:"), "{e}");
@@ -223,20 +223,20 @@ fn input_lock_preserves_matching_entries_but_update_reresolves() {
     let sb = Sandbox::new("lockupd", "packages = []\n[inputs]\nnx = \"github:o/r\"\n");
     sb.allow("work/repo");
     let (bin, log) = fake_nix(&sb);
-    assert!(den_with_nix(&sb, &bin, &["-q", "input", "update"]).status.success());
+    assert!(den_with_nix(&sb, &bin, &["--quiet", "input", "update"]).status.success());
     let first = fs::read_to_string(&log).unwrap().lines().count();
     assert!(first >= 1);
     // lock: nothing to resolve for nx or nixpkgs.
-    let out = den_with_nix(&sb, &bin, &["-q", "input", "lock"]);
+    let out = den_with_nix(&sb, &bin, &["--quiet", "input", "lock"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), first, "lock re-resolved");
     // update: resolves again.
-    assert!(den_with_nix(&sb, &bin, &["-q", "input", "update"]).status.success());
+    assert!(den_with_nix(&sb, &bin, &["--quiet", "input", "update"]).status.success());
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), first * 2);
     // changed manifest URL => lock re-resolves only that input.
     sb.add_repo("work/repo", "packages = []\n[inputs]\nnx = \"github:o/other\"\n");
     sb.allow("work/repo");
-    assert!(den_with_nix(&sb, &bin, &["-q", "input", "lock"]).status.success());
+    assert!(den_with_nix(&sb, &bin, &["--quiet", "input", "lock"]).status.success());
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(calls.lines().count(), first * 2 + 1);
     assert!(calls.lines().last().unwrap().contains("github:o/other"));
@@ -388,18 +388,18 @@ fn profile_is_emitted_natively_per_shell_and_in_json() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
-    run(&["trust", "allow", "-q"]);
-    let bash = run(&["env", "activate", "--shell", "bash", "-q"]);
+    run(&["--quiet", "trust", "allow"]);
+    let bash = run(&["--quiet", "env", "activate", "--shell", "bash"]);
     assert!(bash.ends_with("alias c=1\nalias b=1\n") && !bash.contains("sh -c") && !bash.contains("alias z"), "{bash}");
-    let zsh = run(&["env", "activate", "--shell", "zsh", "-q"]);
+    let zsh = run(&["--quiet", "env", "activate", "--shell", "zsh"]);
     assert!(zsh.ends_with("alias c=1\nalias z=1\n"), "{zsh}");
-    let fish = run(&["env", "activate", "--shell", "fish", "-q"]);
+    let fish = run(&["--quiet", "env", "activate", "--shell", "fish"]);
     assert!(fish.ends_with("alias f 1\n") && !fish.contains("sh -c"), "{fish}");
-    let nu = run(&["env", "activate", "--shell", "nu", "-q"]);
+    let nu = run(&["--quiet", "env", "activate", "--shell", "nu"]);
     assert!(nu.ends_with("alias n = 1\n"), "{nu}");
-    let json: serde_json::Value = serde_json::from_str(&run(&["--format", "json", "env", "activate", "-q"])).unwrap();
-    assert_eq!(json["profile"]["bash"], "alias b=1");
-    assert_eq!(json["profile"]["nu"], "alias n = 1");
+    let json: serde_json::Value = serde_json::from_str(&run(&["--format", "json", "--quiet", "env", "activate"])).unwrap();
+    assert_eq!(json["data"]["profile"]["bash"], "alias b=1");
+    assert_eq!(json["data"]["profile"]["nu"], "alias n = 1");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -411,17 +411,17 @@ fn hooks_are_sh_wrapped_everywhere_and_in_json_and_status_lists_profile_layers()
     );
     sb.allow("work/repo");
     for shell in ["bash", "zsh"] {
-        let act = stdout(&sb.den(&["env", "activate", "--shell", shell, "-q"]));
+        let act = stdout(&sb.den(&["--quiet", "env", "activate", "--shell", shell]));
         assert!(act.contains("sh -c 'echo it'\\''s on'\n"), "{act}");
         let de = stdout(&sb.den(&["env", "deactivate", "--shell", shell]));
         assert!(de.contains("sh -c 'echo bye'\n") && !de.lines().any(|l| l == "echo bye"), "{de}");
     }
-    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--format", "json", "env", "activate", "-q"]))).unwrap();
-    assert_eq!(json["hooks"]["on_enter"], "echo it's on");
-    assert_eq!(json["hooks"]["on_leave"], "echo bye");
+    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--format", "json", "--quiet", "env", "activate"]))).unwrap();
+    assert_eq!(json["data"]["hooks"]["on_enter"], "echo it's on");
+    assert_eq!(json["data"]["hooks"]["on_leave"], "echo bye");
     let st: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--format", "json", "env", "status"]))).unwrap();
-    assert_eq!(st["profile_layers"]["bash"], serde_json::json!(["repo"]));
-    assert!(st["overrides"].as_array().unwrap().is_empty());
+    assert_eq!(st["data"]["profile_layers"]["bash"], serde_json::json!(["repo"]));
+    assert!(st["data"]["overrides"].as_array().unwrap().is_empty());
     let txt = stdout(&sb.den(&["env", "status"]));
     assert!(txt.contains("Profile:") && txt.contains("bash"), "{txt}");
 }
@@ -430,7 +430,7 @@ fn hooks_are_sh_wrapped_everywhere_and_in_json_and_status_lists_profile_layers()
 fn activate_json_omits_hooks_when_unset() {
     let sb = Sandbox::new("nohooks", "packages = []\n");
     sb.allow("work/repo");
-    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--format", "json", "env", "activate", "-q"]))).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout(&sb.den(&["--format", "json", "--quiet", "env", "activate"]))).unwrap();
     assert!(json.get("hooks").is_none(), "{json}");
 }
 

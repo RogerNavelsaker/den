@@ -166,6 +166,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "toml",
  "toml_edit",
 ]
@@ -314,7 +315,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "rhizome"
 version = "0.1.0"
-source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=a792b7a24465fb09da3702c3a33ca9ce3fd2e83a#a792b7a24465fb09da3702c3a33ca9ce3fd2e83a"
+source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=d0acd6e069778c6c8b4d42deccc26ae1eb959f80#d0acd6e069778c6c8b4d42deccc26ae1eb959f80"
 dependencies = [
  "clap",
  "clap_complete",
