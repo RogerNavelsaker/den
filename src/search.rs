@@ -246,13 +246,16 @@ pub fn render_plain(hits: &[Hit]) -> String {
 
 /// TTY stdout: aligned `<alias>.<pkg>  <version>  <status|description>` columns.
 pub fn render_table(hits: &[Hit]) -> String {
-    let refs: Vec<String> = hits.iter().map(Hit::reference).collect();
-    let ref_w = refs.iter().map(String::len).max().unwrap_or(0);
-    let ver_w = hits.iter().map(|h| h.version.len()).max().unwrap_or(0);
-    hits.iter()
-        .zip(&refs)
-        .map(|(h, r)| format!("{}\n", format!("{r:<ref_w$}  {:<ver_w$}  {}", h.version, h.extra).trim_end()))
-        .collect()
+    let rows: Vec<Vec<String>> = hits
+        .iter()
+        .map(|h| vec![h.reference(), h.version.clone(), h.extra.clone()])
+        .collect();
+    let table = rhizome::ui::table(&["PACKAGE", "VERSION", "STATUS"], &rows);
+    if table.is_empty() {
+        table
+    } else {
+        format!("{table}\n")
+    }
 }
 
 #[cfg(test)]
@@ -346,7 +349,16 @@ mod tests {
             "nx",
         )
         .unwrap();
-        assert_eq!(render_table(&hits), "nx.ripgrep  16.0.0  current\nnx.fd       10      old\n");
+        assert_eq!(
+            render_table(&hits),
+            rhizome::ui::table(
+                &["PACKAGE", "VERSION", "STATUS"],
+                &[
+                    vec!["nx.ripgrep".to_string(), "16.0.0".to_string(), "current".to_string()],
+                    vec!["nx.fd".to_string(), "10".to_string(), "old".to_string()],
+                ]
+            ) + "\n"
+        );
     }
 
     #[test]

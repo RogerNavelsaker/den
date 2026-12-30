@@ -416,7 +416,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         let store_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let key = manifest_hash_hex(merged, root);
         let cache_file = base_dir.join(".cache");
-        fs::write(&cache_file, format!("{key}\t{store_path}\n"))
+        rhizome::jsonl::atomic_write(&cache_file, format!("{key}\t{store_path}\n").as_bytes())
             .map_err(|e| format!("{}: {e}", cache_file.display()))?;
         let _ = fs::remove_file(base_dir.join("build.log"));
         link_env_shortcut(&base_dir, &store_path)?;
@@ -476,10 +476,7 @@ pub fn hand_off_build_lock(root: Option<&Path>, child_pid: u32) {
             let _ = fs::remove_file(&lock_path);
             return;
         }
-        let tmp = base_dir.join(format!("build.lock.{me}.tmp"));
-        if fs::write(&tmp, &child).is_ok() && fs::rename(&tmp, &lock_path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+        let _ = rhizome::jsonl::atomic_write(&lock_path, child.as_bytes());
     });
 }
 
@@ -557,10 +554,9 @@ pub fn lock_inputs(merged: &DenManifest, root: Option<&Path>, update: bool) -> R
     }
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
     let lock_path = base_dir.join("den.lock");
-    let tmp_path = base_dir.join("den.lock.tmp");
     let lock_toml = toml::to_string_pretty(&locked).map_err(|e| e.to_string())?;
-    fs::write(&tmp_path, lock_toml).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    rhizome::jsonl::atomic_write(&lock_path, lock_toml.as_bytes())
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     Ok((lock_path, locked.len()))
 }
 
@@ -946,9 +942,9 @@ mod lock_tests {
     const PATH_META: &str = r#"{"original":{"type":"path","path":"/home/u/flake"},"locked":{"type":"path","path":"/home/u/flake","narHash":"sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="},"originalUrl":"path:/home/u/flake","url":"path:/home/u/flake?narHash=sha256-BBBB"}"#;
     const UNPINNED_META: &str = r#"{"original":{"type":"github","owner":"NixOS","repo":"nixpkgs"},"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs"}}"#;
 
-    fn input_fixture(name: &str, alias_meta: &str, lock_extra: &[(&str, &str)], url: &str) -> Vec<String> {
-        let base = std::env::temp_dir().join(format!("den-lock-unit-in-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+    fn input_fixture(_name: &str, alias_meta: &str, lock_extra: &[(&str, &str)], url: &str) -> Vec<String> {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let base = tmp.path();
         let mut merged = DenManifest::default();
         merged.inputs.insert("np".to_string(), url.to_string());
         let root = base.join("repo");
@@ -957,9 +953,7 @@ mod lock_tests {
         entries.remove("env_url:site");
         entries.insert("np".to_string(), alias_meta.to_string());
         write_lock(&root, entries);
-        let issues = check_lock(&merged, Some(&root), true).unwrap();
-        let _ = fs::remove_dir_all(&base);
-        issues
+        check_lock(&merged, Some(&root), true).unwrap()
     }
 
     #[test]
@@ -1020,19 +1014,18 @@ mod lock_tests {
 
     #[test]
     fn lock_check_uses_repo_layer_instead_of_personal_base() {
-        let root = std::env::temp_dir().join(format!("den-portable-lock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let root = tmp.path();
         fs::create_dir_all(root.join(".den")).unwrap();
         fs::write(root.join(".den/den.toml"), "packages = []\n").unwrap();
         let mut entries = BTreeMap::new();
         entries.insert("nixpkgs".to_string(), GITHUB_META.to_string());
         entries.insert("packages_hash".to_string(), crate::shell::stable_hash_hex(b""));
-        write_lock(&root, entries);
+        write_lock(root, entries);
         let mut personal = DenManifest::default();
         personal.packages.push("personal".to_string());
         personal.inputs.insert("personal".to_string(), "github:personal/base".to_string());
-        assert_eq!(super::check_lock(&personal, Some(&root), false).unwrap(), Vec::<String>::new());
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(super::check_lock(&personal, Some(root), false).unwrap(), Vec::<String>::new());
     }
 
     #[test]

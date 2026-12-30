@@ -376,11 +376,8 @@ pub fn render_envs_table(hubs: &[HubEnv]) -> String {
 mod tests {
     use super::*;
 
-    fn scratch(label: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("den-hub-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn scratch(_label: &str) -> PathBuf {
+        tempfile::tempdir_in(".").unwrap().keep()
     }
 
     fn write(path: &Path, body: &str) {
