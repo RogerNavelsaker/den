@@ -101,15 +101,29 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
     Ok(RunPlan { mvs_spec, nix })
 }
 
+/// Nix lambda for `den pkg show`: `default_outputs` mirrors the install expression (`meta.outputsToInstall`, else `[ "out" ]`).
+pub const PKG_SHOW_INNER: &str = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; default_outputs = (p.meta or {}).outputsToInstall or [ \"out\" ]; meta = p.meta or {}; }";
+
 #[derive(Debug, PartialEq)]
 pub struct PkgInfo {
     pub version: String,
     pub outputs: Vec<String>,
+    /// Outputs installed when the spec has no `^` (`meta.outputsToInstall`).
+    pub default_outputs: Vec<String>,
     pub description: String,
     pub homepage: Vec<String>,
 }
 
-/// Parses `{ version, outputs, meta: { description, homepage } }`; `homepage` may be a string or an array.
+/// Renders `outputs` with `*` on each default, e.g. `out, bin*, man*, dev`.
+pub fn outputs_with_default_marks(info: &PkgInfo) -> String {
+    info.outputs
+        .iter()
+        .map(|o| if info.default_outputs.contains(o) { format!("{o}*") } else { o.clone() })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parses `{ version, outputs, default_outputs, meta: { description, homepage } }`; `homepage` may be a string or an array.
 pub fn parse_pkg_info(json_text: &str) -> Result<PkgInfo, String> {
     let v: Value = serde_json::from_str(json_text).map_err(|e| format!("unparseable package metadata: {e}"))?;
     let meta = v.get("meta").unwrap_or(&Value::Null);
@@ -123,6 +137,7 @@ pub fn parse_pkg_info(json_text: &str) -> Result<PkgInfo, String> {
     Ok(PkgInfo {
         version: str_field(&v, "version"),
         outputs: strings(v.get("outputs")),
+        default_outputs: strings(v.get("default_outputs")),
         description: str_field(meta, "description"),
         homepage: strings(meta.get("homepage")),
     })
@@ -295,6 +310,42 @@ mod tests {
         assert_eq!(b.homepage, ["https://a", "https://b"]);
         assert_eq!(b.version, "");
         assert!(parse_pkg_info("nope").is_err());
+    }
+
+    /// Evaluates the real `PKG_SHOW_INNER` lambda on multiverse-, rn-mkFake- and no-meta-shaped attrsets; skipped without `nix`.
+    #[test]
+    fn pkg_show_inner_reports_default_outputs() {
+        if std::process::Command::new("nix").arg("--version").output().is_err() {
+            eprintln!("skipping: nix not on PATH");
+            return;
+        }
+        let expr = format!(
+            "let f = ({PKG_SHOW_INNER}); in [ \
+               (f {{ outputs = [\"out\" \"bin\" \"man\" \"dev\"]; meta = {{ outputsToInstall = [\"out\" \"bin\" \"man\"]; description = \"d\"; }}; version = \"1\"; }}) \
+               (f {{ outputs = [\"out\" \"dev\"]; }}) \
+             ]"
+        );
+        let out = std::process::Command::new("nix")
+            .args(["eval", "--json", "--impure", "--expr", &expr])
+            .output()
+            .expect("run nix eval");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v[0]["default_outputs"], serde_json::json!(["out", "bin", "man"]));
+        assert_eq!(v[0]["outputs"], serde_json::json!(["out", "bin", "man", "dev"]));
+        assert_eq!(v[1]["default_outputs"], serde_json::json!(["out"]));
+        let info = parse_pkg_info(&v[0].to_string()).unwrap();
+        assert_eq!(outputs_with_default_marks(&info), "out*, bin*, man*, dev");
+    }
+
+    #[test]
+    fn pkg_info_marks_default_outputs() {
+        let info = parse_pkg_info(r#"{"version":"1","outputs":["out","bin","man","dev"],"default_outputs":["out","bin","man"]}"#).unwrap();
+        assert_eq!(info.default_outputs, ["out", "bin", "man"]);
+        assert_eq!(outputs_with_default_marks(&info), "out*, bin*, man*, dev");
+        let none = parse_pkg_info(r#"{"outputs":["out","dev"]}"#).unwrap();
+        assert!(none.default_outputs.is_empty());
+        assert_eq!(outputs_with_default_marks(&none), "out, dev");
     }
 
     #[test]
