@@ -1,0 +1,23 @@
+name: Notify nixpkg-den
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch upstream-updated to nixpkg-den
+        env:
+          GH_TOKEN: ${{ secrets.NIXPKG_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::NIXPKG_DISPATCH_TOKEN is not set; skipping nixpkg-den dispatch. nixpkg-den's cron will pick up the change."
+            exit 0
+          fi
+          gh api repos/RogerNavelsaker/nixpkg-den/dispatches -f event_type=upstream-updated
