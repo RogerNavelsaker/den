@@ -62,24 +62,24 @@ pub fn is_multiverse_input(alias: &str, url: &str) -> bool {
 
 /// All identifiers of a package ref (`alias`, dotted `name`, every `outputs` entry) are valid Nix identifiers.
 pub fn valid_pkg_idents(alias: Option<&str>, name: &str, outputs: &[&str]) -> bool {
-    alias.is_none_or(is_valid_nix_ident) && name.split('.').all(is_valid_nix_ident) && outputs.iter().all(|o| is_valid_nix_ident(o))
+    alias.is_none_or(is_valid_nix_ident) && name.split('.').all(is_valid_nix_ident) && outputs.iter().all(|o| *o == "*" || is_valid_nix_ident(o))
 }
 
 /// Rejects a malformed spec with a message naming it, before any nix call.
-/// `^*` (all outputs) is not supported: outputs are listed explicitly as `^dev,pi`.
+/// `^*` (every output) is valid only alone; it cannot be combined with named outputs.
 pub fn check_spec(spec: &str) -> Result<(), String> {
     let pkg = PkgRef::parse(spec);
     if pkg.base.is_empty() {
         return Err(format!("empty package name in '{spec}'"));
     }
     let outputs = pkg.outputs();
-    if outputs.contains(&"*") {
-        return Err(format!("'^*' in '{spec}' is not supported; list the outputs explicitly, e.g. '^dev,pi'"));
+    if outputs.contains(&"*") && outputs.len() > 1 {
+        return Err(format!("'^*' in '{spec}' must stand alone; use '^*' for all outputs or list names like '^dev,pi'"));
     }
     if outputs.contains(&"") {
         return Err(format!("empty output name in '{spec}'; list outputs as '^dev,pi' with no blanks or trailing comma"));
     }
-    if let Some(bad) = outputs.iter().find(|o| !is_valid_nix_ident(o)) {
+    if let Some(bad) = outputs.iter().find(|o| **o != "*" && !is_valid_nix_ident(o)) {
         return Err(format!("invalid output name '{bad}' in '{spec}'"));
     }
     Ok(())
@@ -112,6 +112,11 @@ impl<'a> PkgRef<'a> {
     /// Output names in spec order (`^dev,pi` -> `["dev", "pi"]`); empty when there is no `^` selector.
     pub fn outputs(&self) -> Vec<&'a str> {
         self.output.map_or_else(Vec::new, |o| o.split(',').collect())
+    }
+
+    /// `^*`: every output the package exposes, resolved by nix at build time.
+    pub fn all_outputs(&self) -> bool {
+        self.outputs() == ["*"]
     }
 
     /// `(alias, name)` when the base is `<alias>.<name>` or `<alias>:<name>`.
@@ -234,9 +239,13 @@ fn is_valid_store_path_shape(p: &str) -> bool {
 /// `@rev` / `@daysBehind:` pins are only valid on multiverse inputs; on any other
 /// input they are rejected instead of silently installing the tip.
 /// Nix helper: use the multiverse `fast` attr when it evaluates, else the slow one.
+/// The whole probe sits inside `tryEval`: forcing `f` itself can throw (fast index throws for some entries).
 pub(crate) const DEN_FAST_LET: &str =
-    "_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;";
+    "_denFast = f: s: let t = builtins.tryEval (f != null && f.outPath != null); in if t.success && t.value then f else s;";
 
+/// Package selection as nix exprs, one per explicit output (`^dev,pi` -> two, all sharing the `@rev` pin).
+/// Omitted outputs and `^*` resolve to a list read from the derivation (`meta.outputsToInstall` / `outputs`), so they
+/// return one list expr. The list is read from the eval path: fast fake derivations carry `outputs` but no `meta`.
 pub(crate) fn pkg_expr(
     p: &str,
     alias: &str,
@@ -245,39 +254,26 @@ pub(crate) fn pkg_expr(
     outputs: &[&str],
     is_mv: bool,
 ) -> Result<Vec<String>, String> {
-    pkg_expr_mode(p, alias, name, rev, outputs, is_mv, true)
-}
-
-/// Real (non-fast) derivation exprs; required by `nix run`, which rejects fast fake derivations.
-pub(crate) fn pkg_expr_slow(
-    p: &str,
-    alias: &str,
-    name: &str,
-    rev: Option<&str>,
-    outputs: &[&str],
-    is_mv: bool,
-) -> Result<Vec<String>, String> {
-    pkg_expr_mode(p, alias, name, rev, outputs, is_mv, false)
-}
-
-/// One expression per output (`^dev,pi` -> two), all sharing the same `@rev` pin; no outputs -> one default-output expression.
-fn pkg_expr_mode(
-    p: &str,
-    alias: &str,
-    name: &str,
-    rev: Option<&str>,
-    outputs: &[&str],
-    is_mv: bool,
-    fast: bool,
-) -> Result<Vec<String>, String> {
     check_spec(p)?;
     if !valid_pkg_idents(Some(alias), name, outputs) {
         return Err(format!("invalid package identifier in '{p}'"));
     }
-    if outputs.is_empty() {
-        return Ok(vec![render_one(p, alias, name, rev, "", is_mv, fast)?]);
+    if outputs.is_empty() || outputs == ["*"] {
+        let base = render_one(p, alias, name, rev, "", is_mv, false)?;
+        let names = if outputs.is_empty() { "(d.meta.outputsToInstall or [ \"out\" ])" } else { "d.outputs" };
+        return Ok(vec![format!("(let d = {base}; in builtins.map (o: d.${{o}}) {names})")]);
     }
-    outputs.iter().map(|o| render_one(p, alias, name, rev, &format!(".{o}"), is_mv, fast)).collect()
+    outputs.iter().map(|o| render_one(p, alias, name, rev, &format!(".{o}"), is_mv, false)).collect()
+}
+
+/// Single derivation expr for one package (no output selector). `fast` reads the multiverse fast index via `_denFast`
+/// (needs [`DEN_FAST_LET`] in scope); `nix run` needs `fast = false`, since it rejects fast fake derivations.
+pub(crate) fn pkg_drv_expr(p: &str, alias: &str, name: &str, rev: Option<&str>, is_mv: bool, fast: bool) -> Result<String, String> {
+    check_spec(p)?;
+    if !valid_pkg_idents(Some(alias), name, &[]) {
+        return Err(format!("invalid package identifier in '{p}'"));
+    }
+    render_one(p, alias, name, rev, "", is_mv, fast)
 }
 
 /// Expression for one output selector `out` (`""` or `.<output>`).
@@ -374,7 +370,8 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     }
 
     let mut pkg_exprs = Vec::new();
-    let mut uses_mv = false;
+    // Omitted outputs and `^*` yield a Nix list per package; those are spliced with `++` so buildEnv sees flat derivations.
+    let mut list_exprs = Vec::new();
     for p in &merged.packages {
         let pkg = PkgRef::parse(p);
         let Some((alias, name)) = pkg.split_input() else {
@@ -385,14 +382,13 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
             return Err(format!("invalid package identifier in '{p}'"));
         }
         let is_mv = merged.inputs.get(alias).is_some_and(|u| is_multiverse_input(alias, u)) || alias == "mv";
-        uses_mv |= is_mv;
-        pkg_exprs.extend(pkg_expr(p, alias, name, pkg.rev, &pkg.outputs(), is_mv)?);
+        let exprs = pkg_expr(p, alias, name, pkg.rev, &pkg.outputs(), is_mv)?;
+        let is_list = pkg.outputs().is_empty() || pkg.all_outputs();
+        if is_list { list_exprs.extend(exprs) } else { pkg_exprs.extend(exprs) }
     }
 
     let pkg_list = pkg_exprs.join(" ");
-    if uses_mv {
-        input_lets.push(format!("  {DEN_FAST_LET}"));
-    }
+    let spliced: String = list_exprs.iter().map(|e| format!(" ++ {e}")).collect();
     let let_block = if input_lets.is_empty() {
         String::new()
     } else {
@@ -410,7 +406,7 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
     let base_pkgs = format!("{}with pkgs; ", nixpkgs_prelude(&locked));
 
     let expr = format!(
-        "{base_pkgs}{let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{nix_extra}; }}"
+        "{base_pkgs}{let_block}buildEnv {{ name = \"den-env\"; paths = [ {pkg_list} ]{spliced}{nix_extra}; }}"
     );
 
     fs::create_dir_all(&base_dir).map_err(|e| format!("{}: {e}", base_dir.display()))?;
@@ -1243,12 +1239,12 @@ mod pin_tests {
 
     #[test]
     fn pins_work_on_multiverse_inputs() {
-        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), &[], true).unwrap()[0], "(_denFast ((mv.fast.at \"abc1234\").\"hello\" or null) ((mv.at \"abc1234\").hello))");
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), &[], true).unwrap()[0], "(let d = ((mv.at \"abc1234\").hello); in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))");
         assert_eq!(
             pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), &[], true).unwrap()[0],
-            "(mv.daysBehind \"2026-01-02\" 3).hello"
+            "(let d = (mv.daysBehind \"2026-01-02\" 3).hello; in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))"
         );
-        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, &[], true).unwrap()[0], "(_denFast (mv.fast.tip.\"hello\" or null) (mv.tip.hello))");
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, &[], true).unwrap()[0], "(let d = (mv.tip.hello); in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))");
     }
 
     #[test]
@@ -1261,18 +1257,18 @@ mod pin_tests {
         let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), &[], false)
             .unwrap_err();
         assert!(days.contains("cannot pin '@daysBehind:3:2026-01-02' on non-multiverse input 'nx'"));
-        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, &[], false).unwrap()[0], "nx.hello");
+        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, &[], false).unwrap()[0], "(let d = nx.hello; in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))");
     }
 
     #[test]
     fn multiverse_tip_and_rev_emit_fast_with_fallback_and_output() {
         assert_eq!(
             pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, &[], true).unwrap()[0],
-            "(_denFast (nx.fast.tip.\"jetbrains.idea\" or null) (nx.tip.jetbrains.idea))"
+            "(let d = (nx.tip.jetbrains.idea); in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))"
         );
         assert_eq!(
             pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), &[], true).unwrap()[0],
-            "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\" or null) ((nx.at \"abc\").jetbrains.idea))"
+            "(let d = ((nx.at \"abc\").jetbrains.idea); in builtins.map (o: d.${o}) (d.meta.outputsToInstall or [ \"out\" ]))"
         );
         assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, &["dev"], true).unwrap()[0], "(nx.tip.hello.dev)");
         assert_eq!(pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), &["dev"], true).unwrap()[0], "((nx.at \"abc\").hello.dev)");
@@ -1307,7 +1303,46 @@ mod pin_tests {
 
     #[test]
     fn build_profile_defines_den_fast_helper() {
-        assert!(DEN_FAST_LET.contains("_denFast = f: s: if f != null && (builtins.tryEval f.outPath).success then f else s;"));
+        assert!(DEN_FAST_LET.contains("let t = builtins.tryEval (f != null && f.outPath != null); in if t.success && t.value then f else s;"));
+    }
+
+    /// Regression: `nx.ventoy` (omitted outputs) hard-failed because `_denFast` forced a throwing fast attr outside tryEval.
+    /// Evaluates the real helper with a throwing fast attr; skipped when no `nix` is on PATH.
+    #[test]
+    fn den_fast_falls_back_when_fast_attr_throws() {
+        if Command::new("nix").arg("--version").output().is_err() {
+            eprintln!("skipping: nix not on PATH");
+            return;
+        }
+        let expr = format!(
+            "let {DEN_FAST_LET} fast = {{ tip = {{ ventoy = throw \"multiverse: fast has no store path for ventoy 1.1.18\"; }}; }}; tip = {{ ventoy = \"slow\"; }}; in _denFast (fast.tip.\"ventoy\" or null) tip.ventoy"
+        );
+        let out = Command::new("nix")
+            .args(["eval", "--raw", "--expr", &expr])
+            .output()
+            .expect("run nix eval");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "slow");
+    }
+
+    #[test]
+    fn all_outputs_expands_to_every_output_on_slow_path() {
+        let tip = pkg_expr("nx.openssl^*", "nx", "openssl", None, &["*"], true).unwrap();
+        assert_eq!(tip, ["(let d = (nx.tip.openssl); in builtins.map (o: d.${o}) d.outputs)"]);
+        let at = pkg_expr("nx.openssl@abc^*", "nx", "openssl", Some("abc"), &["*"], true).unwrap();
+        assert!(at[0].contains("(nx.at \"abc\")") && !at[0].contains("fast"), "{}", at[0]);
+        let nonmv = pkg_expr("rn.gh-ops^*", "rn", "gh-ops", None, &["*"], false).unwrap();
+        assert!(nonmv[0].contains("(let d = rn.gh-ops;"), "{}", nonmv[0]);
+        assert!(!tip[0].contains(".*"), "{}", tip[0]);
+    }
+
+    #[test]
+    fn all_outputs_must_stand_alone() {
+        assert!(check_spec("nx.hello^*").is_ok());
+        assert!(PkgRef::parse("nx.hello^*").all_outputs());
+        assert!(!PkgRef::parse("nx.hello^dev").all_outputs());
+        let e = check_spec("nx.hello^*,dev").unwrap_err();
+        assert!(e.contains("must stand alone"), "{e}");
     }
 
     #[test]
@@ -1436,7 +1471,7 @@ mod multi_output_tests {
             ("nx.hello^", "empty output name"),
             ("nx.hello^dev,", "empty output name"),
             ("nx.hello^,pi", "empty output name"),
-            ("nx.hello^*", "'^*' in 'nx.hello^*' is not supported"),
+            ("nx.hello^*,dev", "must stand alone"),
             ("nx.hello^dev,bad!", "invalid output name 'bad!'"),
             ("nx.hello^dev^pi", "invalid output name 'dev^pi'"),
             ("@abc^dev", "empty package name"),
@@ -1462,7 +1497,9 @@ mod multi_output_tests {
         }
         assert_eq!(tip, ["(nx.tip.openssl.bin)", "(nx.tip.openssl.dev)"]);
         assert_eq!(at, ["((nx.at \"abc\").openssl.bin)", "((nx.at \"abc\").openssl.dev)"]);
-        // Without an output the fast path still applies.
-        assert!(pkg_expr("nx.openssl", "nx", "openssl", None, &[], true).unwrap()[0].contains("fast.tip"));
+        // Omitted outputs read meta.outputsToInstall from the eval path; fast fakes carry no meta.
+        let omitted = pkg_expr("nx.openssl", "nx", "openssl", None, &[], true).unwrap();
+        assert!(!omitted[0].contains("fast"), "{}", omitted[0]);
+        assert!(omitted[0].contains("d.meta.outputsToInstall"), "{}", omitted[0]);
     }
 }

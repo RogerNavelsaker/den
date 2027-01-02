@@ -49,6 +49,9 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
     crate::nix::check_spec(package)?;
     let pkg = PkgRef::parse(package);
     let PkgRef { base: pkg_ref, rev, output } = pkg;
+    if pkg.all_outputs() {
+        return Err(format!("'^*' in '{package}' cannot be run: run executes one output; name it (e.g. '^bin') or omit '^' for the default"));
+    }
     let outputs = pkg.outputs();
     let first_output = outputs.first().copied();
     if pkg_ref.starts_with("pkgs.") { return Err("pkgs.* package references are unsupported; use a configured input or an unqualified name".into()); }
@@ -86,8 +89,11 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
         Some(r) => format!("{name}@{r}"),
         None => name.to_string(),
     });
-    let run_outputs = outputs.get(..1).unwrap_or(&[]);
-    let expr = crate::nix::pkg_expr_slow(package, "m", name, rev, run_outputs, true)?.remove(0);
+    // Run needs one derivation: the first named output, or the default derivation (eval path, never the fast index).
+    let expr = match outputs.first() {
+        Some(_) => crate::nix::pkg_expr(package, "m", name, rev, &outputs[..1], true)?.remove(0),
+        None => crate::nix::pkg_drv_expr(package, "m", name, rev, true, false)?,
+    };
     let nix = NixTarget::Expr(format!(
         "let m = (builtins.getFlake {}).multiverse.${{builtins.currentSystem}}; in {expr}",
         crate::nix::nix_str_escape(url)
@@ -266,6 +272,19 @@ pub fn render_table(hits: &[Hit]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_rejects_all_outputs_and_plans_default_or_named_output() {
+        let inputs = BTreeMap::from([("nx".to_string(), "github:fzakaria/nixpkgs-multiverse".to_string())]);
+        let e = plan_run("nx.hello^*", &inputs).err().unwrap();
+        assert!(e.contains("cannot be run"), "{e}");
+        let named = plan_run("nx.hello^bin", &inputs).unwrap();
+        let NixTarget::Expr(expr) = named.nix else { panic!("expected expr") };
+        assert!(expr.ends_with("(m.tip.hello.bin)"), "{expr}");
+        let default = plan_run("nx.hello", &inputs).unwrap();
+        let NixTarget::Expr(expr) = default.nix else { panic!("expected expr") };
+        assert!(expr.ends_with("(m.tip.hello)"), "{expr}");
+    }
 
     #[test]
     fn pkg_info_accepts_string_or_array_homepage() {
