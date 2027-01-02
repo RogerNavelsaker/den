@@ -16,6 +16,20 @@ Flox-style stacked Nix + direnv developer environment CLI.
 - `den completions <shell>` — generate shell completions (`bash`, `zsh`, `fish`, `nushell`)
 - `den capabilities` — print CLI capabilities schema
 
+## Package Specs
+
+`packages = [...]` entries and `den pkg add|show|run` take `<[alias.]name>[@rev][^outputs]`:
+
+- `nx.hello` — default output
+- `nx.hello@<rev>` / `nx.hello@daysBehind:<days>:<YYYY-MM-DD>` — revision pin; multiverse inputs only
+- `nx.openssl^dev` — one output
+- `nx.openssl@<rev>^dev,pi` — comma-separated outputs; one `@rev` pin covers all of them, and each output is installed from the same revision
+- `^*` (all outputs) is not supported; list the outputs explicitly
+
+Empty or invalid output names are rejected before any nix call, e.g. `nx.hello^dev,` or `nx.hello^bad!`.
+`den pkg run` executes the first listed output; `den pkg show` validates the spec and reports package metadata for the whole package.
+An installable for a plain nixpkgs name (`hello^dev,pi`) passes the output list through to nix unchanged.
+
 ## Output & Global Flags
 
 - `--format table|json|toon` — select output format (`table` for humans, `json` for structured envelopes, `toon` for compact token-oriented output)

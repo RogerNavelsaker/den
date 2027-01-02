@@ -850,6 +850,7 @@ fn main() -> ExitCode {
             let pkg = nix::PkgRef::parse(&package);
             let base = pkg.base;
             if base.starts_with("pkgs.") { return emit_err(mode, "pkgs.* package references are unsupported; use a configured input or an unqualified name", 1); }
+            if let Err(e) = nix::check_spec(&package) { return emit_err(mode, &e, 1); }
             if !pkg.idents_valid() { return emit_err(mode, &format!("invalid package identifier in '{package}'"), 1); }
             let mut mv_select: Option<String> = None;
             let mut nonmv_expr: Option<String> = None;
@@ -864,8 +865,8 @@ fn main() -> ExitCode {
                     };
                     let url = nix::locked_input_url(root.as_deref(), alias).unwrap_or_else(|| url.clone());
                     if nix::is_multiverse_input(alias, &url) {
-                        let expr = match nix::pkg_expr(&package, "m", name, pkg.rev, None, true) {
-                            Ok(e) => e,
+                        let expr = match nix::pkg_expr(&package, "m", name, pkg.rev, &[], true) {
+                            Ok(mut e) => e.remove(0),
                             Err(e) => return emit_err(mode, &e, 1),
                         };
                         mv_select = Some(expr);
@@ -1323,6 +1324,9 @@ fn main() -> ExitCode {
             };
             if package.starts_with('-') {
                 return emit_err(mode, &format!("invalid package '{package}'"), 1);
+            }
+            if let Err(e) = nix::check_spec(&package) {
+                return emit_err(mode, &e, 1);
             }
             if let Some((alias, _)) = nix::PkgRef::parse(&package).split_input() {
                 let inputs = match load_merged(cli.base, cli.no_base, cli.repo.as_deref(), core_gate_passes(trust_root.as_deref())) {
