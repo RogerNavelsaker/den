@@ -865,8 +865,8 @@ fn main() -> ExitCode {
                     };
                     let url = nix::locked_input_url(root.as_deref(), alias).unwrap_or_else(|| url.clone());
                     if nix::is_multiverse_input(alias, &url) {
-                        let expr = match nix::pkg_expr(&package, "m", name, pkg.rev, &[], true) {
-                            Ok(mut e) => e.remove(0),
+                        let expr = match nix::pkg_drv_expr(&package, "m", name, pkg.rev, true, true) {
+                            Ok(e) => e,
                             Err(e) => return emit_err(mode, &e, 1),
                         };
                         mv_select = Some(expr);

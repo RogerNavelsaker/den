@@ -24,10 +24,13 @@ Flox-style stacked Nix + direnv developer environment CLI.
 - `nx.hello@<rev>` / `nx.hello@daysBehind:<days>:<YYYY-MM-DD>` — revision pin; multiverse inputs only
 - `nx.openssl^dev` — one output
 - `nx.openssl@<rev>^dev,pi` — comma-separated outputs; one `@rev` pin covers all of them, and each output is installed from the same revision
-- `^*` (all outputs) is not supported; list the outputs explicitly
+- `nx.openssl^*` — every output the package exposes (resolved by nix at build time); must stand alone, so `^*,dev` is rejected
+
+Output selection follows flox's `outputs` semantics: omitting `^` installs the package's default outputs (`meta.outputsToInstall`), a list installs only those outputs, and `^*` installs all of them. `^*` uses the slow (eval) path so the output list is read from the derivation, and it composes with `@rev` pins and non-multiverse (mkFake) inputs.
 
 Empty or invalid output names are rejected before any nix call, e.g. `nx.hello^dev,` or `nx.hello^bad!`.
-`den pkg run` executes the first listed output; `den pkg show` validates the spec and reports package metadata for the whole package.
+`den pkg run` executes one derivation, so it takes one named output (`^bin`) or the default; `^*` is rejected there. `den pkg show` validates the spec and reports package metadata for the whole package.
+Omitted outputs and `^*` read the output list from the eval path (e.g. `nx.ventoy` resolves through `nx.tip.ventoy`), because the multiverse `fast` index has no `meta.outputsToInstall`. Packages that need `allow_unfree` / `allow_insecure` still need those options set.
 An installable for a plain nixpkgs name (`hello^dev,pi`) passes the output list through to nix unchanged.
 
 ## Output & Global Flags
