@@ -865,7 +865,7 @@ fn main() -> ExitCode {
                     };
                     let url = nix::locked_input_url(root.as_deref(), alias).unwrap_or_else(|| url.clone());
                     if nix::is_multiverse_input(alias, &url) {
-                        let expr = match nix::pkg_drv_expr(&package, "m", name, pkg.rev, true, true) {
+                        let expr = match nix::pkg_drv_expr(&package, "m", name, pkg.rev, true, false) {
                             Ok(e) => e,
                             Err(e) => return emit_err(mode, &e, 1),
                         };
@@ -879,7 +879,7 @@ fn main() -> ExitCode {
                 }
                 None => { if pkg.rev.is_some() { return emit_err(mode, "revision selectors require a multiverse input", 1); } format!("nixpkgs#{base}") },
             };
-            let inner = "p: { version = p.version or \"\"; outputs = p.outputs or [ \"out\" ]; meta = p.meta or {}; }";
+            let inner = search::PKG_SHOW_INNER;
             let apply = match &mv_select {
                 Some(sel) => format!("m: let {} in ({inner}) ({sel})", nix::DEN_FAST_LET),
                 None => inner.to_string(),
@@ -910,6 +910,7 @@ fn main() -> ExitCode {
                         "package": package,
                         "version": info.version,
                         "outputs": info.outputs,
+                        "default_outputs": info.default_outputs,
                         "description": info.description,
                         "homepage": info.homepage,
                     })
@@ -920,7 +921,10 @@ fn main() -> ExitCode {
                     println!("  version    : {}", info.version);
                 }
                 if !info.outputs.is_empty() {
-                    println!("  outputs    : {}", info.outputs.join(", "));
+                    println!("  outputs    : {}", search::outputs_with_default_marks(&info));
+                    if info.outputs.iter().any(|o| info.default_outputs.contains(o)) {
+                        println!("               (* = default, installed without ^)");
+                    }
                 }
                 if !info.description.is_empty() {
                     println!("  description: {}", info.description);

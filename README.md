@@ -29,7 +29,7 @@ Flox-style stacked Nix + direnv developer environment CLI.
 Output selection follows flox's `outputs` semantics: omitting `^` installs the package's default outputs (`meta.outputsToInstall`), a list installs only those outputs, and `^*` installs all of them. `^*` uses the slow (eval) path so the output list is read from the derivation, and it composes with `@rev` pins and non-multiverse (mkFake) inputs.
 
 Empty or invalid output names are rejected before any nix call, e.g. `nx.hello^dev,` or `nx.hello^bad!`.
-`den pkg run` executes one derivation, so it takes one named output (`^bin`) or the default; `^*` is rejected there. `den pkg show` validates the spec and reports package metadata for the whole package.
+`den pkg run` executes one derivation, so it takes one named output (`^bin`) or the default; `^*` is rejected there. `den pkg show` validates the spec and reports package metadata for the whole package. Its `outputs` line marks each output installed by default (an entry without `^`, i.e. `meta.outputsToInstall`, or `out` when meta is absent) with `*`, e.g. `out, bin*, man*, dev`; json and toon add a `default_outputs` array and leave `outputs` unchanged.
 Omitted outputs and `^*` read the output list from the eval path (e.g. `nx.ventoy` resolves through `nx.tip.ventoy`), because the multiverse `fast` index has no `meta.outputsToInstall`. Packages that need `allow_unfree` / `allow_insecure` still need those options set.
 An installable for a plain nixpkgs name (`hello^dev,pi`) passes the output list through to nix unchanged.
 
