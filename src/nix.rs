@@ -282,6 +282,9 @@ fn pkg_expr_mode(
 
 /// Expression for one output selector `out` (`""` or `.<output>`).
 fn render_one(p: &str, alias: &str, name: &str, rev: Option<&str>, out: &str, is_mv: bool, fast: bool) -> Result<String, String> {
+    // The fast index holds a plain string (not a set) for many entries, so `fast.<name>.<out>` throws
+    // instead of falling back; output selectors therefore always take the slow `at` attrs.
+    let fast = fast && out.is_empty();
     if !is_mv {
         if let Some(r) = rev {
             return Err(format!(
@@ -1271,14 +1274,8 @@ mod pin_tests {
             pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), &[], true).unwrap()[0],
             "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\" or null) ((nx.at \"abc\").jetbrains.idea))"
         );
-        assert_eq!(
-            pkg_expr("nx.hello^dev", "nx", "hello", None, &["dev"], true).unwrap()[0],
-            "(_denFast (nx.fast.tip.\"hello\".dev or null) (nx.tip.hello.dev))"
-        );
-        assert_eq!(
-            pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), &["dev"], true).unwrap()[0],
-            "(_denFast ((nx.fast.at \"abc\").\"hello\".dev or null) ((nx.at \"abc\").hello.dev))"
-        );
+        assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, &["dev"], true).unwrap()[0], "(nx.tip.hello.dev)");
+        assert_eq!(pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), &["dev"], true).unwrap()[0], "((nx.at \"abc\").hello.dev)");
     }
 
     #[test]
@@ -1453,5 +1450,19 @@ mod multi_output_tests {
     fn pkg_expr_rejects_bad_output_before_rendering() {
         let e = pkg_expr("nx.hello^dev,", "nx", "hello", None, &["dev", ""], true).unwrap_err();
         assert!(e.contains("empty output name"), "{e}");
+    }
+
+    #[test]
+    fn output_selector_never_reads_fast_index() {
+        // `fast.<name>.<out>` throws on string fast entries; an output selector must not reach it, even when fast is requested.
+        let tip = pkg_expr("nx.openssl^bin,dev", "nx", "openssl", None, &["bin", "dev"], true).unwrap();
+        let at = pkg_expr("nx.openssl@abc^bin,dev", "nx", "openssl", Some("abc"), &["bin", "dev"], true).unwrap();
+        for e in tip.iter().chain(at.iter()) {
+            assert!(!e.contains("fast"), "{e}");
+        }
+        assert_eq!(tip, ["(nx.tip.openssl.bin)", "(nx.tip.openssl.dev)"]);
+        assert_eq!(at, ["((nx.at \"abc\").openssl.bin)", "((nx.at \"abc\").openssl.dev)"]);
+        // Without an output the fast path still applies.
+        assert!(pkg_expr("nx.openssl", "nx", "openssl", None, &[], true).unwrap()[0].contains("fast.tip"));
     }
 }
