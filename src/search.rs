@@ -38,15 +38,19 @@ pub enum NixTarget {
 
 #[derive(Debug, PartialEq)]
 pub struct RunPlan {
-    /// `mvs run` spec; `None` when mvs cannot express the request (`^output`, `daysBehind`, non-multiverse).
+    /// `mvs run` spec; `None` when mvs cannot express the request (`^outputs`, `daysBehind`, non-multiverse).
     pub mvs_spec: Option<String>,
     pub nix: NixTarget,
 }
 
-/// Plans `den pkg run <[alias.]name[@rev][^output]>`; `inputs` URLs are already lock-resolved.
+/// Plans `den pkg run <[alias.]name[@rev][^out1,out2]>`; `inputs` URLs are already lock-resolved.
+/// Run executes one derivation, so an expression uses the first listed output; an installable passes the full `^a,b` list to nix.
 pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunPlan, String> {
+    crate::nix::check_spec(package)?;
     let pkg = PkgRef::parse(package);
     let PkgRef { base: pkg_ref, rev, output } = pkg;
+    let outputs = pkg.outputs();
+    let first_output = outputs.first().copied();
     if pkg_ref.starts_with("pkgs.") { return Err("pkgs.* package references are unsupported; use a configured input or an unqualified name".into()); }
     let qualified = pkg.split_input().filter(|(a, _)| inputs.contains_key(*a));
     let mv_alias = inputs.iter().any(|(a, u)| is_multiverse_input(a, u)).then(|| multiverse_alias(inputs));
@@ -59,7 +63,7 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
             return Err(format!("unknown input '{a}' in '{package}'; see 'den input list'"));
         }
     };
-    if !valid_pkg_idents(alias.as_deref(), name, output) {
+    if !valid_pkg_idents(alias.as_deref(), name, &outputs) {
         return Err(format!("invalid package identifier in '{package}'"));
     }
     if rev.is_some() && alias.as_ref().is_none_or(|a| !is_multiverse_input(a, &inputs[a])) {
@@ -74,15 +78,16 @@ pub fn plan_run(package: &str, inputs: &BTreeMap<String, String>) -> Result<RunP
     };
     let url = &inputs[&alias];
     if !is_multiverse_input(&alias, url) {
-        let expr = crate::nix::non_multiverse_pkg_expr(&crate::nix::nix_str_escape(url), name, output);
+        let expr = crate::nix::non_multiverse_pkg_expr(&crate::nix::nix_str_escape(url), name, first_output);
         return Ok(RunPlan { mvs_spec: None, nix: NixTarget::Expr(expr) });
     }
     let is_days = rev.is_some_and(|r| r.starts_with("daysBehind:"));
-    let mvs_spec = (output.is_none() && !is_days).then(|| match rev {
+    let mvs_spec = (outputs.is_empty() && !is_days).then(|| match rev {
         Some(r) => format!("{name}@{r}"),
         None => name.to_string(),
     });
-    let expr = crate::nix::pkg_expr_slow(package, "m", name, rev, output, true)?;
+    let run_outputs = outputs.get(..1).unwrap_or(&[]);
+    let expr = crate::nix::pkg_expr_slow(package, "m", name, rev, run_outputs, true)?.remove(0);
     let nix = NixTarget::Expr(format!(
         "let m = (builtins.getFlake {}).multiverse.${{builtins.currentSystem}}; in {expr}",
         crate::nix::nix_str_escape(url)
@@ -445,5 +450,23 @@ mod tests {
         let hits = parse_attr_names_hits(r#"["gh-ops","ripgrep","GH-x"]"#, "rn", "gh").unwrap();
         assert_eq!(hits.iter().map(Hit::reference).collect::<Vec<_>>(), ["rn.gh-ops", "rn.GH-x"]);
         assert_eq!(nix_attr("x#nixpkgs.x86_64-linux.gh-ops"), "gh-ops");
+    }
+}
+
+#[cfg(test)]
+mod multi_output_run_tests {
+    use super::*;
+
+    #[test]
+    fn run_multi_output_pins_once_and_execs_first_output() {
+        let inputs = BTreeMap::from([("nx".to_string(), "github:x/multiverse".to_string())]);
+        let p = plan_run("nx.hello@abc^dev,pi", &inputs).unwrap();
+        assert_eq!(p.mvs_spec, None);
+        let NixTarget::Expr(x) = p.nix else { panic!() };
+        assert!(x.contains("m.at \"abc\"") && x.contains("hello.dev") && !x.contains("hello.pi"), "{x}");
+        let NixTarget::Expr(e) = plan_run("nixpkgs.hello^dev,pi", &BTreeMap::from([("nixpkgs".to_string(), "github:NixOS/nixpkgs".to_string())])).unwrap().nix else { panic!() };
+        assert!(e.ends_with("f.nixpkgs.${s}.hello).dev"), "{e}");
+        assert_eq!(plan_run("hello^dev,pi", &BTreeMap::new()).unwrap().nix, NixTarget::Installable("nixpkgs#hello^dev,pi".into()));
+        assert!(plan_run("nx.hello^dev,", &inputs).is_err());
     }
 }

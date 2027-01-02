@@ -60,18 +60,39 @@ pub fn is_multiverse_input(alias: &str, url: &str) -> bool {
     alias == "mv" || url.contains("multiverse")
 }
 
-/// All identifiers of a package ref (`alias`, dotted `name`, `output`) are valid Nix identifiers.
-pub fn valid_pkg_idents(alias: Option<&str>, name: &str, output: Option<&str>) -> bool {
-    alias.is_none_or(is_valid_nix_ident) && name.split('.').all(is_valid_nix_ident) && output.is_none_or(is_valid_nix_ident)
+/// All identifiers of a package ref (`alias`, dotted `name`, every `outputs` entry) are valid Nix identifiers.
+pub fn valid_pkg_idents(alias: Option<&str>, name: &str, outputs: &[&str]) -> bool {
+    alias.is_none_or(is_valid_nix_ident) && name.split('.').all(is_valid_nix_ident) && outputs.iter().all(|o| is_valid_nix_ident(o))
 }
 
-/// A package spec `<[alias.]name>[@rev][^output]` split into its parts.
+/// Rejects a malformed spec with a message naming it, before any nix call.
+/// `^*` (all outputs) is not supported: outputs are listed explicitly as `^dev,pi`.
+pub fn check_spec(spec: &str) -> Result<(), String> {
+    let pkg = PkgRef::parse(spec);
+    if pkg.base.is_empty() {
+        return Err(format!("empty package name in '{spec}'"));
+    }
+    let outputs = pkg.outputs();
+    if outputs.contains(&"*") {
+        return Err(format!("'^*' in '{spec}' is not supported; list the outputs explicitly, e.g. '^dev,pi'"));
+    }
+    if outputs.contains(&"") {
+        return Err(format!("empty output name in '{spec}'; list outputs as '^dev,pi' with no blanks or trailing comma"));
+    }
+    if let Some(bad) = outputs.iter().find(|o| !is_valid_nix_ident(o)) {
+        return Err(format!("invalid output name '{bad}' in '{spec}'"));
+    }
+    Ok(())
+}
+
+/// A package spec `<[alias.]name>[@rev][^out1,out2,..]` split into its parts.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct PkgRef<'a> {
     /// `<[alias.]name>` without selectors.
     pub base: &'a str,
     /// `@rev` / `@daysBehind:..` selector; empty selectors are `None`.
     pub rev: Option<&'a str>,
+    /// Raw text after `^`, e.g. `dev,pi`; use [`PkgRef::outputs`] for the names.
     pub output: Option<&'a str>,
 }
 
@@ -88,6 +109,11 @@ impl<'a> PkgRef<'a> {
         PkgRef { base, rev, output }
     }
 
+    /// Output names in spec order (`^dev,pi` -> `["dev", "pi"]`); empty when there is no `^` selector.
+    pub fn outputs(&self) -> Vec<&'a str> {
+        self.output.map_or_else(Vec::new, |o| o.split(',').collect())
+    }
+
     /// `(alias, name)` when the base is `<alias>.<name>` or `<alias>:<name>`.
     pub fn split_input(&self) -> Option<(&'a str, &'a str)> {
         split_pkg_ref(self.base)
@@ -95,9 +121,10 @@ impl<'a> PkgRef<'a> {
 
     /// Every identifier in the spec is a valid Nix identifier.
     pub fn idents_valid(&self) -> bool {
+        let outputs = self.outputs();
         match self.split_input() {
-            Some((alias, name)) => valid_pkg_idents(Some(alias), name, self.output),
-            None => valid_pkg_idents(None, self.base, self.output),
+            Some((alias, name)) => valid_pkg_idents(Some(alias), name, &outputs),
+            None => valid_pkg_idents(None, self.base, &outputs),
         }
     }
 }
@@ -215,37 +242,46 @@ pub(crate) fn pkg_expr(
     alias: &str,
     name: &str,
     rev: Option<&str>,
-    output: Option<&str>,
+    outputs: &[&str],
     is_mv: bool,
-) -> Result<String, String> {
-    pkg_expr_mode(p, alias, name, rev, output, is_mv, true)
+) -> Result<Vec<String>, String> {
+    pkg_expr_mode(p, alias, name, rev, outputs, is_mv, true)
 }
 
-/// Real (non-fast) derivation expr; required by `nix run`, which rejects fast fake derivations.
+/// Real (non-fast) derivation exprs; required by `nix run`, which rejects fast fake derivations.
 pub(crate) fn pkg_expr_slow(
     p: &str,
     alias: &str,
     name: &str,
     rev: Option<&str>,
-    output: Option<&str>,
+    outputs: &[&str],
     is_mv: bool,
-) -> Result<String, String> {
-    pkg_expr_mode(p, alias, name, rev, output, is_mv, false)
+) -> Result<Vec<String>, String> {
+    pkg_expr_mode(p, alias, name, rev, outputs, is_mv, false)
 }
 
+/// One expression per output (`^dev,pi` -> two), all sharing the same `@rev` pin; no outputs -> one default-output expression.
 fn pkg_expr_mode(
     p: &str,
     alias: &str,
     name: &str,
     rev: Option<&str>,
-    output: Option<&str>,
+    outputs: &[&str],
     is_mv: bool,
     fast: bool,
-) -> Result<String, String> {
-    if !valid_pkg_idents(Some(alias), name, output) {
+) -> Result<Vec<String>, String> {
+    check_spec(p)?;
+    if !valid_pkg_idents(Some(alias), name, outputs) {
         return Err(format!("invalid package identifier in '{p}'"));
     }
-    let out = output.map(|o| format!(".{o}")).unwrap_or_default();
+    if outputs.is_empty() {
+        return Ok(vec![render_one(p, alias, name, rev, "", is_mv, fast)?]);
+    }
+    outputs.iter().map(|o| render_one(p, alias, name, rev, &format!(".{o}"), is_mv, fast)).collect()
+}
+
+/// Expression for one output selector `out` (`""` or `.<output>`).
+fn render_one(p: &str, alias: &str, name: &str, rev: Option<&str>, out: &str, is_mv: bool, fast: bool) -> Result<String, String> {
     if !is_mv {
         if let Some(r) = rev {
             return Err(format!(
@@ -341,12 +377,13 @@ pub fn build_profile(merged: &DenManifest, root: Option<&Path>) -> Result<Option
         let Some((alias, name)) = pkg.split_input() else {
             return Err(format!("package '{p}' must use '<input>.<pkg>' (e.g. 'nx.{p}')"));
         };
+        check_spec(p)?;
         if !pkg.idents_valid() {
             return Err(format!("invalid package identifier in '{p}'"));
         }
         let is_mv = merged.inputs.get(alias).is_some_and(|u| is_multiverse_input(alias, u)) || alias == "mv";
         uses_mv |= is_mv;
-        pkg_exprs.push(pkg_expr(p, alias, name, pkg.rev, pkg.output, is_mv)?);
+        pkg_exprs.extend(pkg_expr(p, alias, name, pkg.rev, &pkg.outputs(), is_mv)?);
     }
 
     let pkg_list = pkg_exprs.join(" ");
@@ -698,6 +735,7 @@ pub fn non_multiverse_binding(escaped_url: &str) -> String {
 }
 
 /// Single package from a non-multiverse flake, with `.original` preferred for `nixpkgs.<system>` mkFake entries.
+/// `output` is one output name; mkFake exposes each output as `<pkg>.<output>`.
 pub fn non_multiverse_pkg_expr(escaped_url: &str, name: &str, output: Option<&str>) -> String {
     let out = output.map(|o| format!(".{o}")).unwrap_or_default();
     format!(
@@ -1189,8 +1227,8 @@ mod pin_tests {
 
     #[test]
     fn rejects_invalid_nix_identifiers() {
-        for (alias, name, output) in [("bad!", "hello", None), ("nx", "hello.bad!", None), ("nx", "hello", Some("bad!"))] {
-            assert!(pkg_expr("test", alias, name, None, output, true).is_err());
+        for (alias, name, outputs) in [("bad!", "hello", &[][..]), ("nx", "hello.bad!", &[]), ("nx", "hello", &["bad!"])] {
+            assert!(pkg_expr("test", alias, name, None, outputs, true).is_err());
         }
     }
 
@@ -1202,58 +1240,59 @@ mod pin_tests {
 
     #[test]
     fn pins_work_on_multiverse_inputs() {
-        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), None, true).unwrap(), "(_denFast ((mv.fast.at \"abc1234\").\"hello\" or null) ((mv.at \"abc1234\").hello))");
+        assert_eq!(pkg_expr("mv.hello@abc1234", "mv", "hello", Some("abc1234"), &[], true).unwrap()[0], "(_denFast ((mv.fast.at \"abc1234\").\"hello\" or null) ((mv.at \"abc1234\").hello))");
         assert_eq!(
-            pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), None, true).unwrap(),
+            pkg_expr("mv.hello@daysBehind:3:2026-01-02", "mv", "hello", Some("daysBehind:3:2026-01-02"), &[], true).unwrap()[0],
             "(mv.daysBehind \"2026-01-02\" 3).hello"
         );
-        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, None, true).unwrap(), "(_denFast (mv.fast.tip.\"hello\" or null) (mv.tip.hello))");
+        assert_eq!(pkg_expr("mv.hello", "mv", "hello", None, &[], true).unwrap()[0], "(_denFast (mv.fast.tip.\"hello\" or null) (mv.tip.hello))");
     }
 
     #[test]
     fn pins_rejected_on_non_multiverse_inputs() {
-        let rev = pkg_expr("nx.hello@abc1234", "nx", "hello", Some("abc1234"), None, false).unwrap_err();
+        let rev = pkg_expr("nx.hello@abc1234", "nx", "hello", Some("abc1234"), &[], false).unwrap_err();
         assert_eq!(
             rev,
             "cannot pin '@abc1234' on non-multiverse input 'nx'; use a multiverse input or pin 'nx' in [inputs] / den.lock"
         );
-        let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), None, false)
+        let days = pkg_expr("nx.hello@daysBehind:3:2026-01-02", "nx", "hello", Some("daysBehind:3:2026-01-02"), &[], false)
             .unwrap_err();
         assert!(days.contains("cannot pin '@daysBehind:3:2026-01-02' on non-multiverse input 'nx'"));
-        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, None, false).unwrap(), "nx.hello");
+        assert_eq!(pkg_expr("nx.hello", "nx", "hello", None, &[], false).unwrap()[0], "nx.hello");
     }
 
     #[test]
     fn multiverse_tip_and_rev_emit_fast_with_fallback_and_output() {
         assert_eq!(
-            pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, None, true).unwrap(),
+            pkg_expr("nx.jetbrains.idea", "nx", "jetbrains.idea", None, &[], true).unwrap()[0],
             "(_denFast (nx.fast.tip.\"jetbrains.idea\" or null) (nx.tip.jetbrains.idea))"
         );
         assert_eq!(
-            pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), None, true).unwrap(),
+            pkg_expr("nx.jetbrains.idea@abc", "nx", "jetbrains.idea", Some("abc"), &[], true).unwrap()[0],
             "(_denFast ((nx.fast.at \"abc\").\"jetbrains.idea\" or null) ((nx.at \"abc\").jetbrains.idea))"
         );
         assert_eq!(
-            pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), true).unwrap(),
+            pkg_expr("nx.hello^dev", "nx", "hello", None, &["dev"], true).unwrap()[0],
             "(_denFast (nx.fast.tip.\"hello\".dev or null) (nx.tip.hello.dev))"
         );
         assert_eq!(
-            pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), Some("dev"), true).unwrap(),
+            pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), &["dev"], true).unwrap()[0],
             "(_denFast ((nx.fast.at \"abc\").\"hello\".dev or null) ((nx.at \"abc\").hello.dev))"
         );
     }
 
     #[test]
     fn days_behind_stays_slow_and_output_applies() {
-        let e = pkg_expr("nx.hello@daysBehind:3:2026-01-02^dev", "nx", "hello", Some("daysBehind:3:2026-01-02"), Some("dev"), true)
-            .unwrap();
+        let e = pkg_expr("nx.hello@daysBehind:3:2026-01-02^dev", "nx", "hello", Some("daysBehind:3:2026-01-02"), &["dev"], true)
+            .unwrap()
+            .remove(0);
         assert_eq!(e, "(nx.daysBehind \"2026-01-02\" 3).hello.dev");
         assert!(!e.contains("fast"));
     }
 
     #[test]
     fn non_multiverse_applies_output() {
-        assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, Some("dev"), false).unwrap(), "nx.hello.dev");
+        assert_eq!(pkg_expr("nx.hello^dev", "nx", "hello", None, &["dev"], false).unwrap()[0], "nx.hello.dev");
     }
 
     #[test]
@@ -1364,5 +1403,55 @@ mod error_tests {
         let msg = format_nix_build_error(&long_utf8, None);
         assert!(msg.ends_with("..."), "{msg}");
         assert_eq!(msg.chars().count(), "nix build failed:\n".chars().count() + 203);
+    }
+}
+
+#[cfg(test)]
+mod multi_output_tests {
+    use super::*;
+
+    #[test]
+    fn pkg_ref_splits_output_list() {
+        let p = PkgRef::parse("nx.hello@abc^dev,pi");
+        assert_eq!((p.base, p.rev), ("nx.hello", Some("abc")));
+        assert_eq!(p.outputs(), ["dev", "pi"]);
+        assert!(p.idents_valid());
+        assert!(PkgRef::parse("nx.hello").outputs().is_empty());
+    }
+
+    #[test]
+    fn one_pin_expands_to_one_expr_per_output() {
+        let multi = pkg_expr("nx.hello@abc^dev,pi", "nx", "hello", Some("abc"), &["dev", "pi"], true).unwrap();
+        let dev = pkg_expr("nx.hello@abc^dev", "nx", "hello", Some("abc"), &["dev"], true).unwrap().remove(0);
+        let pi = pkg_expr("nx.hello@abc^pi", "nx", "hello", Some("abc"), &["pi"], true).unwrap().remove(0);
+        assert_eq!(multi, [dev, pi]);
+        assert_eq!(
+            pkg_expr("nx.hello^dev,pi", "nx", "hello", None, &["dev", "pi"], false).unwrap(),
+            ["nx.hello.dev", "nx.hello.pi"]
+        );
+    }
+
+    #[test]
+    fn check_spec_accepts_output_lists_and_rejects_bad_ones_clearly() {
+        assert!(check_spec("nx.hello").is_ok());
+        assert!(check_spec("nx.hello@abc^dev,pi").is_ok());
+        for (spec, needle) in [
+            ("nx.hello^", "empty output name"),
+            ("nx.hello^dev,", "empty output name"),
+            ("nx.hello^,pi", "empty output name"),
+            ("nx.hello^*", "'^*' in 'nx.hello^*' is not supported"),
+            ("nx.hello^dev,bad!", "invalid output name 'bad!'"),
+            ("nx.hello^dev^pi", "invalid output name 'dev^pi'"),
+            ("@abc^dev", "empty package name"),
+        ] {
+            let e = check_spec(spec).unwrap_err();
+            assert!(e.contains(needle), "{spec}: {e}");
+        }
+    }
+
+    #[test]
+    fn pkg_expr_rejects_bad_output_before_rendering() {
+        let e = pkg_expr("nx.hello^dev,", "nx", "hello", None, &["dev", ""], true).unwrap_err();
+        assert!(e.contains("empty output name"), "{e}");
     }
 }
